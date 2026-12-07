@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 async def main(
     scheduler_url=None, handle_message=None, worker_id=None,
-    api_token=None,
+    api_token=None, send_timeout=5,
 ):
     if api_token is None:
         api_token = os.environ.get("AP_MAESTRO_API_TOKEN")
@@ -22,6 +22,8 @@ async def main(
             "API token is required; set "
             "AP_MAESTRO_API_TOKEN or api_token"
         )
+    if send_timeout <= 0:
+        raise ValueError("send_timeout must be positive")
     if scheduler_url is None:
         scheduler_url = os.environ["SCHEDULER_URL"]
     if worker_id is None:
@@ -36,12 +38,56 @@ async def main(
             await websocket.send(json.dumps({
                 "event": "worker.ready",
                 "worker": worker_id,
+                "capabilities": ["dispatch.v1"],
             }))
             async for message in websocket:
-                if handle_message is None:
+                try:
+                    decoded = json.loads(message)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    if handle_message is not None:
+                        raise
+                    print(f"Received: {message}", flush=True)
+                    continue
+                if (
+                    isinstance(decoded, dict)
+                    and decoded.get("event") == "ap_maestro.dispatch"
+                ):
+                    message_id = decoded.get("message_id")
+                    if (
+                        not isinstance(message_id, str)
+                        or not message_id.strip() or "payload" not in decoded
+                    ):
+                        raise ValueError("Invalid durable dispatch envelope")
+                    try:
+                        if handle_message is None:
+                            print(f"Received: {decoded['payload']}", flush=True)
+                            result = None
+                        else:
+                            result = await handle_message(decoded["payload"])
+                        acknowledgement = json.dumps({
+                            "event": "ap_maestro.completed",
+                            "message_id": message_id,
+                            "result": result,
+                        }, allow_nan=False)
+                    except Exception as exc:
+                        try:
+                            await asyncio.wait_for(websocket.send(json.dumps({
+                                "event": "ap_maestro.failed",
+                                "message_id": message_id,
+                                "error": f"{type(exc).__name__}: {exc}",
+                            })), timeout=send_timeout)
+                        except Exception:
+                            logger.exception(
+                                "Failed to acknowledge handler failure"
+                            )
+                        raise
+                    await asyncio.wait_for(
+                        websocket.send(acknowledgement), timeout=send_timeout
+                    )
+                elif handle_message is None:
                     print(f"Received: {message}", flush=True)
                 else:
-                    await handle_message(json.loads(message))
+                    await handle_message(decoded)
         except ConnectionClosed as exc:
             if exc.rcvd is not None and exc.rcvd.code == 1008:
                 raise RuntimeError(

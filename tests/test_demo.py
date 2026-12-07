@@ -19,21 +19,21 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(caught.exception.status_code, 503)
 
-    async def test_manual_collection_broadcasts_its_identifier(self):
+    async def test_manual_collection_dispatches_its_identifier(self):
         with (
             patch.object(demo.node, "connections", {object(), object()}),
             patch.object(
-                demo.node, "broadcast", new_callable=AsyncMock
-            ) as broadcast,
+                demo.node, "dispatch", new_callable=AsyncMock
+            ) as dispatch,
             patch("builtins.print"),
         ):
             collection = await demo.collect_snapshots()
 
         self.assertEqual(collection.connected_workers, 2)
-        broadcast.assert_awaited_once_with({
+        dispatch.assert_awaited_once_with({
             "event": "snapshot.requested",
             **collection.model_dump(mode="json"),
-        })
+        }, message_id=str(collection.collection_id))
 
     async def test_health_reports_readiness_and_worker_count(self):
         with patch.object(demo, "ready", False):
@@ -63,7 +63,7 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
                 worker = SnapshotWorker()
 
             with patch("builtins.print"):
-                await worker.handle_message({
+                result = await worker.handle_message({
                     "event": "snapshot.requested",
                     "collection_id": str(collection_id),
                     "requested_at": requested_at,
@@ -71,6 +71,7 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
 
             reports = list(Path(directory).glob("*.json"))
             self.assertEqual(len(reports), 1)
+            self.assertEqual(result, {"report_path": str(reports[0])})
             self.assertEqual(
                 list(Path(directory).glob("*.tmp")), []
             )

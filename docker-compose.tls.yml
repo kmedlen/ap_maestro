@@ -1,0 +1,28 @@
+services:
+  scheduler:
+    ports: !reset []
+
+  gateway:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${HTTPS_PORT:-8443}:443"
+    environment:
+      SCHEDULER_PORT: "${SCHEDULER_PORT:-8000}"
+    volumes:
+      - ./demo/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./demo/tls/server.crt:/etc/nginx/tls/server.crt:ro
+      - ./demo/tls/server.key:/etc/nginx/tls/server.key:ro
+    depends_on:
+      scheduler:
+        condition: service_healthy
+
+  worker:
+    environment:
+      SCHEDULER_URL: wss://gateway/scheduler/signals
+      SSL_CERT_FILE: /etc/ap-maestro/ca.crt
+    volumes:
+      - ./demo/tls/ca.crt:/etc/ap-maestro/ca.crt:ro
+    depends_on:
+      gateway:
+        condition: service_started

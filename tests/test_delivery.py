@@ -167,7 +167,10 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             json.loads(websocket.send.await_args.args[0]),
-            {"event": "worker.ready", "worker": "reports-1"},
+            {
+                "event": "worker.ready", "worker": "reports-1",
+                "capabilities": ["dispatch.v1"],
+            },
         )
 
     async def test_registration_rejection_is_fatal(self):

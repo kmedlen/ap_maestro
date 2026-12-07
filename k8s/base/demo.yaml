@@ -1,0 +1,136 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: scheduler-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: demo-reports
+spec:
+  storageClassName: replace-with-rwx-storage-class
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scheduler
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ap-maestro-scheduler
+  template:
+    metadata:
+      labels:
+        app: ap-maestro-scheduler
+    spec:
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: scheduler
+          image: registry.example.com/ap-maestro:0.1.0
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: AP_MAESTRO_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ap-maestro-auth
+                  key: api-token
+            - name: SCHEDULER_PORT
+              value: "8000"
+            - name: DATASTORE_URL
+              value: sqlite:////data/scheduler.db
+            - name: REPORTS_DIR
+              value: /reports
+            - name: COLLECTION_INTERVAL_SECONDS
+              value: "30"
+          volumeMounts:
+            - name: scheduler-data
+              mountPath: /data
+            - name: demo-reports
+              mountPath: /reports
+              readOnly: true
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - >-
+                  import os, urllib.request;
+                  request = urllib.request.Request(
+                  'http://127.0.0.1:8000/scheduler/health',
+                  headers={'Authorization': 'Bearer ' +
+                  os.environ['AP_MAESTRO_API_TOKEN']});
+                  urllib.request.urlopen(request, timeout=2)
+            periodSeconds: 5
+            timeoutSeconds: 3
+      volumes:
+        - name: scheduler-data
+          persistentVolumeClaim:
+            claimName: scheduler-data
+        - name: demo-reports
+          persistentVolumeClaim:
+            claimName: demo-reports
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scheduler
+spec:
+  selector:
+    app: ap-maestro-scheduler
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: ap-maestro-worker
+  template:
+    metadata:
+      labels:
+        app: ap-maestro-worker
+    spec:
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: worker
+          image: registry.example.com/ap-maestro:0.1.0
+          command: ["python", "demo_worker.py"]
+          env:
+            - name: AP_MAESTRO_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ap-maestro-auth
+                  key: api-token
+            - name: SCHEDULER_URL
+              value: ws://scheduler:8000/scheduler/signals
+            - name: REPORTS_DIR
+              value: /reports
+          volumeMounts:
+            - name: demo-reports
+              mountPath: /reports
+      volumes:
+        - name: demo-reports
+          persistentVolumeClaim:
+            claimName: demo-reports

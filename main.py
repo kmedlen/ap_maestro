@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from apscheduler.triggers.interval import IntervalTrigger
@@ -42,6 +43,22 @@ class Report(BaseModel):
     cpu_count: int | None
 
 
+class ExecutionRecord(BaseModel):
+    worker_id: str
+    status: Literal["pending", "completed", "failed", "unknown"]
+    attempts: int
+    result: Any
+    error: str | None
+    updated_at: datetime
+
+
+class DispatchRecord(BaseModel):
+    message_id: str
+    payload: Any
+    created_at: datetime
+    executions: list[ExecutionRecord]
+
+
 @node.router.get("/health")
 async def health():
     if not ready:
@@ -69,16 +86,28 @@ async def collect_snapshots():
         requested_at=datetime.now(timezone.utc),
         connected_workers=len(node.connections),
     )
-    await node.broadcast({
+    await node.dispatch({
         "event": "snapshot.requested",
         **collection.model_dump(mode="json"),
-    })
+    }, message_id=str(collection.collection_id))
     print(
         f"Requested collection {collection.collection_id} "
         f"from {collection.connected_workers} connected workers",
         flush=True,
     )
     return collection
+
+
+@node.router.get(
+    "/collections/{collection_id}/executions",
+    response_model=DispatchRecord,
+    responses={404: {"description": "Unknown collection"}},
+)
+async def collection_executions(collection_id: UUID):
+    record = await node.get_dispatch(str(collection_id))
+    if record is None:
+        raise HTTPException(status_code=404, detail="Unknown collection")
+    return record
 
 
 @node.router.get("/reports", response_model=list[Report])

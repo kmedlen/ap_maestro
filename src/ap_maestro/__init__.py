@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
+import json
 import logging
 import os
 import secrets
@@ -22,6 +23,8 @@ from fastapi import (
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.requests import HTTPConnection
 import uvicorn
+
+from .executions import ExecutionStore
 
 
 logger = logging.getLogger(__name__)
@@ -98,6 +101,9 @@ class Scheduler:
         self.connections = set()
         self.worker_id = worker_id or socket.gethostname()
         self.workers = {}
+        self._worker_sessions = {}
+        self._dispatch_workers = set()
+        self._execution_store = None
         self._api_token = (
             os.environ.get("AP_MAESTRO_API_TOKEN")
             if api_token is None
@@ -187,6 +193,77 @@ class Scheduler:
 
         return outcome
 
+    async def dispatch(self, message, *, message_id=None):
+        if (
+            self.role != "scheduler" or self._execution_store is None
+            or self.scheduler is None or not self.scheduler.running
+        ):
+            raise RuntimeError("dispatch requires a running scheduler")
+        message_id = str(uuid4()) if message_id is None else str(message_id)
+        if not message_id.strip():
+            raise ValueError("message_id must be nonempty")
+        payload_json = json.dumps(message, allow_nan=False)
+        payload = json.loads(payload_json)
+        clients = tuple(self.workers.items())
+        self._execution_store.create(message_id, payload_json, [
+            (
+                worker_id, self._worker_sessions[worker_id],
+                worker_id in self._dispatch_workers,
+            )
+            for worker_id, websocket in clients
+        ])
+        outcome = BroadcastResult(message_id=message_id)
+        supported = []
+        for worker_id, websocket in clients:
+            if worker_id in self._dispatch_workers:
+                supported.append((worker_id, websocket))
+            else:
+                outcome.failed_for[worker_id] = (
+                    "Worker does not support durable dispatch"
+                )
+        envelope = {
+            "event": "ap_maestro.dispatch",
+            "message_id": message_id,
+            "payload": payload,
+        }
+        try:
+            results = await asyncio.gather(*(
+                asyncio.wait_for(
+                    websocket.send_json(envelope), timeout=self.send_timeout
+                )
+                for worker_id, websocket in supported
+            ), return_exceptions=True)
+            for (worker_id, websocket), result in zip(supported, results):
+                if isinstance(result, BaseException):
+                    reason = str(result) or type(result).__name__
+                    outcome.failed_for[worker_id] = reason
+                    await self._disconnect(
+                        worker_id, websocket, reason, close=True
+                    )
+                else:
+                    outcome.sent_to.append(worker_id)
+            for worker_id, reason in outcome.failed_for.items():
+                await self._notify(
+                    self.handle_delivery_failed, worker_id, message_id, reason
+                )
+            return outcome
+        except BaseException:
+            try:
+                self._execution_store.interrupt(
+                    "Dispatch interrupted", message_id=message_id
+                )
+            except Exception:
+                logger.exception("Failed to record interrupted dispatch")
+            raise
+
+    async def get_dispatch(self, message_id):
+        if (
+            self.role != "scheduler" or self._execution_store is None
+            or self.scheduler is None or not self.scheduler.running
+        ):
+            raise RuntimeError("get_dispatch requires a running scheduler")
+        return self._execution_store.read(str(message_id))
+
     async def _close_connection(self, websocket, code, reason):
         try:
             await asyncio.wait_for(
@@ -210,6 +287,15 @@ class Scheduler:
 
         del self.workers[worker_id]
         self.connections.discard(websocket)
+        connection_id = self._worker_sessions.pop(worker_id, None)
+        self._dispatch_workers.discard(worker_id)
+        if self._execution_store is not None and connection_id is not None:
+            try:
+                self._execution_store.interrupt(
+                    reason, connection_id=connection_id
+                )
+            except Exception:
+                logger.exception("Failed to record worker disconnection")
 
         if close:
             await self._close_connection(
@@ -262,11 +348,39 @@ class Scheduler:
 
             worker_id = candidate
             self.workers[worker_id] = websocket
+            self._worker_sessions[worker_id] = str(uuid4())
+            capabilities = registration.get("capabilities")
+            if isinstance(capabilities, list) and "dispatch.v1" in capabilities:
+                self._dispatch_workers.add(worker_id)
             self.connections.add(websocket)
             logger.info("Worker %s connected", worker_id)
 
             while True:
                 message = await websocket.receive_json()
+                if isinstance(message, dict) and message.get("event") in (
+                    "ap_maestro.completed", "ap_maestro.failed"
+                ):
+                    if (
+                        self._execution_store is None
+                        or self.workers.get(worker_id) is not websocket
+                    ):
+                        continue
+                    message_id = message.get("message_id")
+                    failed = message["event"] == "ap_maestro.failed"
+                    if (
+                        not isinstance(message_id, str)
+                        or not message_id.strip()
+                        or (failed and not isinstance(message.get("error"), str))
+                    ):
+                        logger.warning("Invalid execution acknowledgement")
+                        continue
+                    self._execution_store.acknowledge(
+                        message_id, worker_id,
+                        self._worker_sessions[worker_id],
+                        "failed" if failed else "completed",
+                        result=None if failed else message.get("result"),
+                        error=message["error"] if failed else None,
+                    )
                 logger.debug(
                     "Message received from worker %s", worker_id
                 )
@@ -309,6 +423,7 @@ class Scheduler:
             self.handle_message,
             worker_id=self.worker_id,
             api_token=self._api_token,
+            send_timeout=self.send_timeout,
         )
         raise RuntimeError("Worker stopped unexpectedly")
 
@@ -351,6 +466,9 @@ class Scheduler:
         if self.role == "scheduler":
             store = SQLAlchemyJobStore(url=self.datastore_url)
             try:
+                execution_store = ExecutionStore(store.engine)
+                execution_store.initialize()
+                self._execution_store = execution_store
                 scheduler = AsyncIOScheduler(
                     jobstores={"default": store},
                     job_defaults={"misfire_grace_time": None},
@@ -363,6 +481,7 @@ class Scheduler:
                 )
                 scheduler.start()
             except BaseException:
+                self._execution_store = None
                 store.shutdown()
                 raise
 
@@ -373,6 +492,13 @@ class Scheduler:
                 else:
                     yield self
             finally:
+                try:
+                    execution_store.interrupt(
+                        "Scheduler stopped before acknowledgement"
+                    )
+                except Exception:
+                    logger.exception("Failed to record scheduler shutdown")
+                self._execution_store = None
                 if scheduler.running:
                     scheduler.shutdown(wait=True)
                     await stopped.wait()

@@ -125,6 +125,11 @@ class AuthenticationTests(unittest.IsolatedAsyncioTestCase):
                 ("/scheduler/reports", "GET"),
                 ("/scheduler/schedules", "GET"),
                 ("/scheduler/collections", "POST"),
+                (
+                    "/scheduler/collections/"
+                    "f0efc040-6d69-4f57-8655-e3d75625e639/executions",
+                    "GET",
+                ),
             ):
                 with self.subTest(path=path):
                     messages = await self._call(
@@ -266,3 +271,39 @@ class AuthenticationTests(unittest.IsolatedAsyncioTestCase):
             ],
             [{"APMaestroToken": []}],
         )
+
+    async def test_collection_execution_endpoint_contract(self):
+        collection_id = "f0efc040-6d69-4f57-8655-e3d75625e639"
+        record = {
+            "message_id": collection_id,
+            "payload": {"event": "snapshot.requested"},
+            "created_at": "2026-12-07T12:00:00Z",
+            "executions": [{
+                "worker_id": "worker-1", "status": "completed", "attempts": 1,
+                "result": {"report_path": "/reports/one.json"}, "error": None,
+                "updated_at": "2026-12-07T12:00:01Z",
+            }],
+        }
+        app = FastAPI()
+        app.include_router(demo.node.router, prefix="/scheduler")
+        path = "/scheduler/collections/" + collection_id + "/executions"
+        with (
+            patch.object(demo.node, "_api_token", "test-only-token"),
+            patch.object(demo.node, "get_dispatch", new_callable=AsyncMock) as read,
+        ):
+            read.return_value = record
+            response = await self._call(app, path=path, authorization="Bearer test-only-token")
+            self.assertEqual(response[0]["status"], 200)
+            body = b"".join(item.get("body", b"") for item in response)
+            self.assertEqual(json.loads(body), record)
+            read.assert_awaited_once_with(collection_id)
+            read.return_value = None
+            response = await self._call(app, path=path, authorization="Bearer test-only-token")
+            self.assertEqual(response[0]["status"], 404)
+            read.reset_mock()
+            response = await self._call(app, path="/scheduler/collections/invalid/executions", authorization="Bearer test-only-token")
+            self.assertEqual(response[0]["status"], 422)
+            read.assert_not_awaited()
+        contract = app.openapi()["paths"]["/scheduler/collections/{collection_id}/executions"]["get"]
+        self.assertTrue({"200", "401", "404", "422"}.issubset(contract["responses"]))
+        self.assertEqual(contract["responses"]["200"]["content"]["application/json"]["schema"]["$ref"], "#/components/schemas/DispatchRecord")

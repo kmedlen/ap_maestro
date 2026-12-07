@@ -1,0 +1,21 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ap-maestro
+spec:
+  ingressClassName: replace-with-ingress-class
+  tls:
+    - hosts:
+        - maestro.example.com
+      secretName: ap-maestro-tls
+  rules:
+    - host: maestro.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: scheduler
+                port:
+                  name: http

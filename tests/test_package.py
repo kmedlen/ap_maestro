@@ -69,10 +69,11 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
             datastore_url="sqlite:///custom.db",
         )
 
+        store = MagicMock()
         with (
             patch.object(
                 package, "SQLAlchemyJobStore",
-                return_value=sentinel.store,
+                return_value=store,
             ) as create_store,
             patch.object(
                 package, "AsyncIOScheduler", return_value=engine
@@ -88,7 +89,7 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
             url="sqlite:///custom.db"
         )
         create_scheduler.assert_called_once_with(
-            jobstores={"default": sentinel.store},
+            jobstores={"default": store},
             job_defaults={"misfire_grace_time": None},
         )
         engine.shutdown.assert_called_once_with(wait=True)
@@ -138,7 +139,7 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
         started = asyncio.Event()
         stopped = asyncio.Event()
 
-        async def receive(url, handle_message, worker_id=None, api_token=None):
+        async def receive(url, handle_message, worker_id=None, api_token=None, send_timeout=5):
             started.set()
             try:
                 await asyncio.Event().wait()
@@ -165,6 +166,7 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
                 node.handle_message,
                 worker_id=node.worker_id,
                 api_token="test-only-token",
+                send_timeout=node.send_timeout,
             )
 
     async def test_broadcast_without_connections_completes(self):
@@ -254,7 +256,10 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(
                     registration,
-                    {"event": "worker.ready", "worker": "worker-1"},
+                    {
+                        "event": "worker.ready", "worker": "worker-1",
+                        "capabilities": ["dispatch.v1"],
+                    },
                 )
                 output.assert_called_once_with(
                     "Received: heartbeat", flush=True
@@ -362,7 +367,7 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
             scheduler_url="ws://scheduler/signals",
         )
 
-        async def fail(url, handle_message, worker_id=None, api_token=None):
+        async def fail(url, handle_message, worker_id=None, api_token=None, send_timeout=5):
             await handle_message({"event": "heartbeat"})
 
         node.handle_message = AsyncMock(

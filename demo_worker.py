@@ -48,6 +48,7 @@ class SnapshotWorker(Scheduler):
         temporary.write_text(json.dumps(report, indent=2) + "\n")
         temporary.replace(destination)
         print(f"Saved report {destination.name}", flush=True)
+        return {"report_path": str(destination)}
 
 
 async def run():
