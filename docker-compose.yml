@@ -1,0 +1,49 @@
+services:
+  scheduler:
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    ports:
+      - "127.0.0.1:${SCHEDULER_PORT:-8000}:${SCHEDULER_PORT:-8000}"
+    environment:
+      AP_MAESTRO_API_TOKEN: "${AP_MAESTRO_API_TOKEN:?Set AP_MAESTRO_API_TOKEN}"
+      SCHEDULER_PORT: "${SCHEDULER_PORT:-8000}"
+      DATASTORE_URL: sqlite:////data/scheduler.db
+      REPORTS_DIR: /reports
+      COLLECTION_INTERVAL_SECONDS: "30"
+    volumes:
+      - scheduler-data:/data
+      - demo-reports:/reports:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, urllib.request; request = urllib.request.Request('http://127.0.0.1:' + os.environ['SCHEDULER_PORT'] + '/scheduler/health', headers={'Authorization': 'Bearer ' + os.environ['AP_MAESTRO_API_TOKEN']}); urllib.request.urlopen(request, timeout=2)"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  worker:
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    command: ["python", "demo_worker.py"]
+    environment:
+      AP_MAESTRO_API_TOKEN: "${AP_MAESTRO_API_TOKEN:?Set AP_MAESTRO_API_TOKEN}"
+      SCHEDULER_URL: ws://scheduler:${SCHEDULER_PORT:-8000}/scheduler/signals
+      REPORTS_DIR: /reports
+    volumes:
+      - demo-reports:/reports
+    depends_on:
+      scheduler:
+        condition: service_healthy
+    deploy:
+      replicas: 3
+
+volumes:
+  scheduler-data:
+  demo-reports:

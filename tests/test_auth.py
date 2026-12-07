@@ -1,0 +1,268 @@
+import json
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from fastapi import FastAPI
+
+import ap_maestro as package
+from ap_maestro import Scheduler, worker
+import main as demo
+
+
+class AuthenticationTests(unittest.IsolatedAsyncioTestCase):
+    def _app(self, api_token="test-only-token"):
+        node = Scheduler(role="scheduler", api_token=api_token)
+        app = FastAPI()
+
+        @node.router.get("/status")
+        async def status():
+            return {"ok": True}
+
+        @app.get("/public")
+        async def public():
+            return {"public": True}
+
+        app.include_router(node.router, prefix="/scheduler")
+        return node, app
+
+    async def _call(
+        self,
+        app,
+        path="/scheduler/status",
+        authorization=None,
+        kind="http",
+        method="GET",
+    ):
+        headers = [(b"host", b"test")]
+        if authorization is not None:
+            headers.append(
+                (b"authorization", authorization.encode("utf-8"))
+            )
+
+        scope = {
+            "type": kind,
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "scheme": "ws" if kind == "websocket" else "http",
+            "method": method,
+            "path": path,
+            "raw_path": path.encode(),
+            "root_path": "",
+            "query_string": b"",
+            "headers": headers,
+            "server": ("test", 80),
+            "client": ("127.0.0.1", 12345),
+            "subprotocols": [],
+        }
+        if kind == "websocket":
+            events = [
+                {"type": "websocket.connect"},
+                {
+                    "type": "websocket.receive",
+                    "text": json.dumps({
+                        "event": "worker.ready",
+                        "worker": "worker-1",
+                    }),
+                },
+                {
+                    "type": "websocket.disconnect",
+                    "code": 1000,
+                    "reason": "",
+                },
+            ]
+        else:
+            events = [{
+                "type": "http.request",
+                "body": b"",
+                "more_body": False,
+            }]
+
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        await app(scope, AsyncMock(side_effect=events), send)
+        return sent
+
+    async def test_http_accepts_only_valid_bearer_token(self):
+        node, app = self._app()
+
+        for authorization, expected in (
+            (None, 401),
+            ("Bearer incorrect", 401),
+            ("Basic test-only-token", 401),
+            ("Bearer test-only-token", 200),
+            ("bearer test-only-token", 200),
+        ):
+            with self.subTest(authorization=authorization):
+                messages = await self._call(
+                    app, authorization=authorization
+                )
+                self.assertEqual(messages[0]["status"], expected)
+                if expected == 401:
+                    self.assertEqual(
+                        dict(messages[0]["headers"])[
+                            b"www-authenticate"
+                        ],
+                        b"Bearer",
+                    )
+                body = b"".join(
+                    message.get("body", b"")
+                    for message in messages
+                )
+                self.assertNotIn(b"test-only-token", body)
+
+    async def test_all_demo_operations_require_authentication(self):
+        app = FastAPI()
+        app.include_router(demo.node.router, prefix="/scheduler")
+
+        with patch.object(
+            demo.node, "_api_token", "test-only-token"
+        ):
+            for path, method in (
+                ("/scheduler/health", "GET"),
+                ("/scheduler/reports", "GET"),
+                ("/scheduler/schedules", "GET"),
+                ("/scheduler/collections", "POST"),
+            ):
+                with self.subTest(path=path):
+                    messages = await self._call(
+                        app, path=path, method=method
+                    )
+                    self.assertEqual(messages[0]["status"], 401)
+
+    async def test_websocket_authenticates_before_registration(self):
+        for authorization, accepted in (
+            (None, False),
+            ("Bearer incorrect", False),
+            ("Bearer test-only-token", True),
+        ):
+            with self.subTest(authorization=authorization):
+                node, app = self._app()
+                node.handle_worker_disconnected = AsyncMock()
+
+                messages = await self._call(
+                    app,
+                    path="/scheduler/signals",
+                    authorization=authorization,
+                    kind="websocket",
+                )
+
+                if accepted:
+                    self.assertEqual(
+                        messages[0]["type"], "websocket.accept"
+                    )
+                    node.handle_worker_disconnected.assert_awaited_once()
+                else:
+                    self.assertEqual(
+                        messages[0]["type"], "websocket.close"
+                    )
+                    self.assertEqual(messages[0]["code"], 1008)
+                    node.handle_worker_disconnected.assert_not_awaited()
+
+                self.assertEqual(node.workers, {})
+
+    async def test_start_requires_token_before_opening_resources(self):
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch.object(package, "SQLAlchemyJobStore") as store,
+            patch.object(package, "_Server") as server,
+            patch.object(worker, "connect") as connect,
+        ):
+            for role in ("scheduler", "worker"):
+                for token in (None, "", "   ", 42):
+                    with self.subTest(role=role, token=token):
+                        node = Scheduler(
+                            role=role,
+                            scheduler_url=(
+                                "ws://scheduler/signals"
+                                if role == "worker"
+                                else None
+                            ),
+                            api_token=token,
+                        )
+                        with self.assertRaisesRegex(
+                            ValueError, "API token is required"
+                        ):
+                            async with node.start():
+                                self.fail("Startup should fail")
+
+            store.assert_not_called()
+            server.assert_not_called()
+            connect.assert_not_called()
+
+    async def test_raw_worker_requires_token_before_connecting(self):
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch.object(worker, "connect") as connect,
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "API token is required"
+            ):
+                await worker.main("ws://scheduler/signals")
+            connect.assert_not_called()
+
+    async def test_environment_token_and_explicit_override(self):
+        with patch.dict(
+            "os.environ",
+            {"AP_MAESTRO_API_TOKEN": "environment-test-token"},
+        ):
+            node, app = self._app(api_token=None)
+            messages = await self._call(
+                app,
+                authorization="Bearer environment-test-token",
+            )
+            self.assertEqual(messages[0]["status"], 200)
+
+            node, app = self._app(api_token="explicit-test-token")
+            messages = await self._call(
+                app,
+                authorization="Bearer explicit-test-token",
+            )
+            self.assertEqual(messages[0]["status"], 200)
+            messages = await self._call(
+                app,
+                authorization="Bearer environment-test-token",
+            )
+            self.assertEqual(messages[0]["status"], 401)
+
+    async def test_worker_passes_token_in_header(self):
+        connector = AsyncMock()
+        connector.__aiter__.return_value = []
+
+        with patch.object(
+            worker, "connect", return_value=connector
+        ) as connect:
+            await worker.main(
+                "ws://scheduler/signals",
+                api_token="explicit-test-token",
+            )
+
+        connect.assert_called_once_with(
+            "ws://scheduler/signals",
+            additional_headers={
+                "Authorization": "Bearer explicit-test-token"
+            },
+        )
+
+    async def test_host_application_routes_are_unchanged(self):
+        node, app = self._app()
+        messages = await self._call(app, path="/public")
+        self.assertEqual(messages[0]["status"], 200)
+
+    def test_openapi_exposes_bearer_authorization(self):
+        node, app = self._app()
+        schema = app.openapi()
+        self.assertEqual(
+            schema["components"]["securitySchemes"][
+                "APMaestroToken"
+            ],
+            {"type": "http", "scheme": "bearer"},
+        )
+        self.assertEqual(
+            schema["paths"]["/scheduler/status"]["get"][
+                "security"
+            ],
+            [{"APMaestroToken": []}],
+        )

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ap-maestro"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "apscheduler[sqlalchemy]==3.11.3",
+    "sniffio",
+    "fastapi",
+    "opentelemetry-api>=1.44,<1.46",
+    "uvicorn",
+    "websockets>=14,<16",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
