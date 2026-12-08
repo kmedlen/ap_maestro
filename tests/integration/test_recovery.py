@@ -24,7 +24,7 @@ def wait_for(callback, seconds=60):
 
 
 class DockerDemo:
-    def __init__(self, policy=None, mode="normal", delay=0):
+    def __init__(self, policy=None, mode="normal", delay=0, metroid=False):
         self.env = os.environ.copy()
         run_id = self.env["AP_MAESTRO_TEST_RUN_ID"]
         self.project = "ap-maestro-it-" + run_id[:12] + "-" + uuid4().hex[:8]
@@ -35,6 +35,7 @@ class DockerDemo:
         ]
         self.policy = policy or {}
         self.mode = mode
+        self.metroid = metroid
         self.delay = delay
         self.collections = []
         self.closed = False
@@ -66,6 +67,8 @@ class DockerDemo:
             ],
             "depends_on": {"scheduler": {"condition": "service_healthy"}},
         }
+        if self.metroid:
+            special["deploy"] = {"replicas": 0}
         lines = [
             "services:", "  scheduler:", "    ports: !reset []",
             "    image: " + image, '    restart: "no"',
@@ -74,12 +77,23 @@ class DockerDemo:
             "    volumes: " + json.dumps([fixtures]),
             "    labels: " + json.dumps(labels),
             "  worker:", "    image: " + image, '    restart: "no"',
-            "    deploy: " + json.dumps({"replicas": 2}),
+            "    deploy: " + json.dumps({"replicas": 0 if self.metroid else 2}),
+            "    environment: " + json.dumps({"WORKER_ROLE": "observer" if self.metroid else "snapshot"}),
             "    labels: " + json.dumps(labels),
             "  special-worker: " + json.dumps(special),
-            "volumes: " + json.dumps({"scheduler-data": {"labels": labels}, "demo-reports": {"labels": labels}}),
+            "volumes: " + json.dumps({"scheduler-data": {"labels": labels}, "demo-reports": {"labels": labels}, "samus-data": {"labels": labels}}),
             "networks: " + json.dumps({"default": {"labels": labels}}),
         ]
+        for worker_id in ("worker-upgrade", "worker-explain", "worker-complete"):
+            core = {
+                "image": image, "restart": "no", "labels": labels,
+                "deploy": {"replicas": 1 if self.metroid else 0},
+            }
+            if self.metroid and worker_id == "worker-upgrade" and self.mode == "hold_apply_ack":
+                core["environment"] = {"PYTHONPATH": "/app"}
+                core["command"] = ["python", "-B", "-u", "/fixtures/fixture_app.py", "upgrade-worker"]
+                core["volumes"] = [fixtures]
+            lines.insert(-2, "  " + worker_id + ": " + json.dumps(core))
         self.overlay.write_text("\n".join(lines) + "\n")
 
     def run(self, command, source=None, timeout=180):

@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi import FastAPI
 
@@ -122,6 +122,10 @@ class AuthenticationTests(unittest.IsolatedAsyncioTestCase):
         ):
             for path, method in (
                 ("/scheduler/health", "GET"),
+                ("/scheduler/upgrades", "GET"),
+                ("/scheduler/upgrades", "POST"),
+                ("/scheduler/upgrades/f0efc040-6d69-4f57-8655-e3d75625e639", "GET"),
+                ("/scheduler/samus", "GET"),
                 ("/scheduler/reports", "GET"),
                 ("/scheduler/schedules", "GET"),
                 ("/scheduler/collections", "POST"),
@@ -271,6 +275,35 @@ class AuthenticationTests(unittest.IsolatedAsyncioTestCase):
             ],
             [{"APMaestroToken": []}],
         )
+
+    async def test_upgrade_api_contract_and_unknown_workflow(self):
+        workflow_id = "f0efc040-6d69-4f57-8655-e3d75625e639"
+        run = {
+            "workflow_id": workflow_id, "status": "queued", "stage": 0,
+            "current_step": "apply", "waiting_for": None, "results": {},
+            "error": None, "notification_status": "pending", "observer_dispatch_id": None,
+            "created_at": "2026-12-08T12:00:00Z", "updated_at": "2026-12-08T12:00:00Z",
+        }
+        workflows = MagicMock()
+        workflows.create.return_value = run
+        workflows.inspect = AsyncMock(return_value={**run, "dispatches": {"apply": None, "explain": None, "complete": None}, "observer_dispatch": None})
+        workflows.list.return_value = [run]
+        workflows.profile.return_value = {"profile": None, "workflow_id": None, "applied_at": None}
+        app = FastAPI()
+        app.include_router(demo.node.router, prefix="/scheduler")
+        with patch.object(demo.node, "_api_token", "test-token"), patch.object(demo, "ready", True), patch.object(demo, "workflows", workflows):
+            response = await self._call(app, "/scheduler/upgrades", authorization="Bearer test-token", method="POST")
+            self.assertEqual(response[0]["status"], 202)
+            self.assertEqual(json.loads(response[1]["body"])["workflow_id"], workflow_id)
+            response = await self._call(app, "/scheduler/upgrades", authorization="Bearer test-token")
+            self.assertEqual(response[0]["status"], 200)
+            self.assertEqual(json.loads(response[1]["body"])[0]["status"], "queued")
+            response = await self._call(app, "/scheduler/samus", authorization="Bearer test-token")
+            self.assertEqual(response[0]["status"], 200)
+            self.assertIsNone(json.loads(response[1]["body"])["profile"])
+            workflows.inspect.return_value = None
+            response = await self._call(app, "/scheduler/upgrades/" + workflow_id, authorization="Bearer test-token")
+            self.assertEqual(response[0]["status"], 404)
 
     async def test_collection_execution_endpoint_contract(self):
         collection_id = "f0efc040-6d69-4f57-8655-e3d75625e639"

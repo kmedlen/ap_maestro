@@ -45,6 +45,24 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
     def execution(self, message_id="request-1", index=0):
         return self.store.read(message_id)["executions"][index]
 
+    async def test_targeted_dispatch_only_sends_and_records_selected_workers(self):
+        first = self.connect("first")
+        second = self.connect("second")
+        receipt = await self.node.dispatch({"event": "targeted"}, message_id="targeted", worker_ids=["second"])
+        first.send_json.assert_not_awaited()
+        second.send_json.assert_awaited_once()
+        self.assertEqual(receipt.sent_to, ["second"])
+        self.assertEqual([row["worker_id"] for row in self.store.read("targeted")["executions"]], ["second"])
+
+    async def test_invalid_or_missing_targets_do_not_create_or_send_work(self):
+        websocket = self.connect("one")
+        for targets in ([], "one", {"one"}, ["one", "one"], [None], [1], [""], ["offline"]):
+            with self.subTest(targets=targets):
+                with self.assertRaises(ValueError):
+                    await self.node.dispatch({}, message_id="targeted", worker_ids=targets)
+        websocket.send_json.assert_not_awaited()
+        self.assertIsNone(self.store.read("targeted"))
+
     async def test_request_and_all_targets_are_committed_before_send(self):
         first = self.connect("a")
         second = self.connect("b")

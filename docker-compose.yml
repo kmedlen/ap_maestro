@@ -11,7 +11,8 @@ services:
       SCHEDULER_PORT: "${SCHEDULER_PORT:-8000}"
       DATASTORE_URL: sqlite:////data/scheduler.db
       REPORTS_DIR: /reports
-      COLLECTION_INTERVAL_SECONDS: "30"
+      UPGRADE_INTERVAL_SECONDS: "30"
+      WORKFLOW_DB: /data/workflows.db
     volumes:
       - scheduler-data:/data
       - demo-reports:/reports:ro
@@ -36,14 +37,69 @@ services:
       AP_MAESTRO_API_TOKEN: "${AP_MAESTRO_API_TOKEN:?Set AP_MAESTRO_API_TOKEN}"
       SCHEDULER_URL: ws://scheduler:${SCHEDULER_PORT:-8000}/scheduler/signals
       REPORTS_DIR: /reports
+      WORKER_ROLE: observer
     volumes:
       - demo-reports:/reports
     depends_on:
       scheduler:
         condition: service_healthy
     deploy:
-      replicas: 3
+      replicas: 0
+
+  worker-upgrade:
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    command: ["python", "demo_worker.py"]
+    environment:
+      AP_MAESTRO_API_TOKEN: "${AP_MAESTRO_API_TOKEN:?Set AP_MAESTRO_API_TOKEN}"
+      SCHEDULER_URL: ws://scheduler:${SCHEDULER_PORT:-8000}/scheduler/signals
+      REPORTS_DIR: /reports
+      WORKER_ROLE: apply
+      SAMUS_DB: /samus/samus.db
+    volumes:
+      - demo-reports:/reports
+      - samus-data:/samus
+    depends_on:
+      scheduler:
+        condition: service_healthy
+
+  worker-explain:
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    command: ["python", "demo_worker.py"]
+    environment:
+      AP_MAESTRO_API_TOKEN: "${AP_MAESTRO_API_TOKEN:?Set AP_MAESTRO_API_TOKEN}"
+      SCHEDULER_URL: ws://scheduler:${SCHEDULER_PORT:-8000}/scheduler/signals
+      REPORTS_DIR: /reports
+      WORKER_ROLE: explain
+    volumes:
+      - demo-reports:/reports
+    depends_on:
+      scheduler:
+        condition: service_healthy
+
+  worker-complete:
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    command: ["python", "demo_worker.py"]
+    environment:
+      AP_MAESTRO_API_TOKEN: "${AP_MAESTRO_API_TOKEN:?Set AP_MAESTRO_API_TOKEN}"
+      SCHEDULER_URL: ws://scheduler:${SCHEDULER_PORT:-8000}/scheduler/signals
+      REPORTS_DIR: /reports
+      WORKER_ROLE: complete
+    volumes:
+      - demo-reports:/reports
+    depends_on:
+      scheduler:
+        condition: service_healthy
 
 volumes:
   scheduler-data:
   demo-reports:
+  samus-data:

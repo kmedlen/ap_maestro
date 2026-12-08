@@ -7,6 +7,6 @@ COPY src ./src
 
 RUN pip install --no-cache-dir .
 
-COPY main.py demo_worker.py .
+COPY main.py demo_worker.py demo_metroid.py .
 
 CMD ["python", "main.py"]

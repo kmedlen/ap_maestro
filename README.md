@@ -286,8 +286,27 @@ The scheduler logs the worker’s registration. The worker calls your `handle_me
 
 ## Docker demonstration
 
-The demo runs one standalone scheduler and three SnapshotWorker instances.
-It uses the installed package's `serve=True` mode and subclass handler API.
+The default demo runs one standalone scheduler and three workers that upgrade
+Samus Aran's equipment. It uses the installed package's `serve=True` mode and
+subclass handler API. The workflow controller is demo application code;
+AP Maestro provides targeted dispatch, acknowledgements, retries, and history.
+
+```mermaid
+flowchart LR
+    S[Scheduler] --> A[Worker 1: apply random upgrade]
+    A --> D[(Private Samus SQLite database)]
+    A -->|saved result| S
+    S --> B[Worker 2: explain change]
+    B -->|explanation| S
+    S --> C[Worker 3: confirm completion]
+    C -->|confirmation| S
+    S --> O[Optional observers: inventory and lore]
+```
+
+Each stage starts after the preceding stage acknowledges success. The scheduler
+passes the returned result to the next worker. Random choices include unique
+abilities, suit upgrades, and repeatable energy or missile capacity increases.
+Gravity Suit requires Varia Suit in this demo's progression rules.
 
 Start everything:
 
@@ -297,12 +316,10 @@ docker compose -p multi-scheduler-demo ps
 docker compose -p multi-scheduler-demo logs -f
 ```
 
-The scheduler requests snapshots every 30 seconds when workers are connected.
-Each worker saves its own JSON report containing:
-
-- Collection ID and worker ID
-- Request and collection timestamps
-- Python version, platform, and visible CPU count
+The scheduler queues an upgrade every 30 seconds when all three required workers
+are connected and no workflow is active. `UPGRADE_INTERVAL_SECONDS` controls the
+interval. Watch `worker-upgrade`, `worker-explain`, and `worker-complete` logs;
+each line includes the workflow ID so the whole run can be followed.
 
 The scheduler defaults to port 8000. Set `SCHEDULER_PORT` to choose another:
 
@@ -318,7 +335,67 @@ The package also reads `SCHEDULER_PORT` outside Docker. An explicit
 `Scheduler(..., port=9100)` argument overrides the environment variable.
 Workers need no inbound ports.
 
-### Manual collection
+### Follow an upgrade workflow
+
+Queue a run, inspect recent runs, and view Samus's latest acknowledged profile:
+
+```sh
+curl -s -H "Authorization: Bearer $AP_MAESTRO_API_TOKEN" -X POST http://localhost:8000/scheduler/upgrades
+curl -s -H "Authorization: Bearer $AP_MAESTRO_API_TOKEN" http://localhost:8000/scheduler/upgrades
+curl -s -H "Authorization: Bearer $AP_MAESTRO_API_TOKEN" http://localhost:8000/scheduler/samus
+```
+
+POST returns HTTP 202 and a `workflow_id`. Use that returned UUID in
+`GET /scheduler/upgrades/{workflow_id}` to see status, intermediate results,
+per-stage execution attempts, and observer outcomes. The list defaults to 20
+runs; `?limit=100` is the maximum. An unknown UUID returns 404, an invalid UUID
+returns 422, and requests before startup finishes return 503. All routes require
+the same API token. HTTP 202 means queued; completion is asynchronous.
+
+Workflows execute in request order. A missing required worker leaves a run
+`waiting`, with `waiting_for` naming the worker. Persisted progress resumes after
+a scheduler restart. Each stage allows three attempts with a one-second retry
+delay and a 30-second execution deadline. Exhausted failures stop the chain;
+Worker 3 never announces success for a failed earlier stage.
+
+Worker 1 commits the profile change and its workflow ID in one SQLite
+transaction. Retrying the same workflow returns its original random upgrade.
+This prevents a lost acknowledgement from applying a second upgrade. Logs may
+repeat on retries. This demonstration does not provide a general exactly-once
+execution guarantee for arbitrary handlers.
+
+Extra workers are observers: they print lore at startup and receive inventory
+summaries after future completed runs. Their failures remain visible in execution
+history without changing the completed core workflow. `notification_status=sent`
+means the observer dispatch was saved, not that every observer finished. An
+observer joining after a notification is sent waits for a future run.
+
+| Data | Owner | Default Docker location |
+| --- | --- | --- |
+| Jobs and execution attempts | Scheduler / AP Maestro | `scheduler-data:/data/scheduler.db` |
+| Workflow progress and returned results | Scheduler demo | `scheduler-data:/data/workflows.db` |
+| Samus profile and applied upgrade IDs | Worker 1 | `samus-data:/samus/samus.db` |
+
+The scheduler never opens Worker 1's database. `/scheduler/samus` returns its
+latest acknowledged profile, which can lag during a lost acknowledgement; it
+returns `profile: null` before the first saved application result. `WORKFLOW_DB`
+and `SAMUS_DB` configure the two demo databases. Demo workflow and business
+records have no automatic retention; the package's seven-day retention applies
+to its execution ledger. Back up all three databases with the demo stopped to
+preserve a consistent complete demo. The package backup commands below cover
+only its configured scheduler datastore.
+
+Descriptions use original paraphrases of Nintendo's
+[Metroid Dread abilities](https://metroid.nintendo.com/dread/samus/) and
+[Samus background](https://metroid.nintendo.com/dread/news/metroid-dread-report-vol-5/).
+Upgrade order and capacity values are dummy demo rules. No Nintendo artwork is
+included, and no Internet connection is required for lore at runtime.
+
+### Manual snapshot collection
+
+The original snapshot request and report inspection remain available. All demo
+roles also handle snapshot requests; snapshots are now requested manually.
+
 
 Check readiness and the connected-worker count:
 
@@ -416,10 +493,10 @@ curl -s -H "Authorization: Bearer $AP_MAESTRO_API_TOKEN" http://localhost:8000/s
 
 ### Scale and stop
 
-Change the worker count:
+Add two observer workers alongside the three required roles:
 
 ```sh
-docker compose -p multi-scheduler-demo up -d --scale worker=5
+docker compose -p multi-scheduler-demo up -d --scale worker=2
 ```
 
 Stop the demo:
@@ -428,9 +505,10 @@ Stop the demo:
 docker compose -p multi-scheduler-demo stop
 ```
 
-The existing `scheduler-data` volume retains SQLite. The `demo-reports` volume
-retains worker reports across container replacements. Reports accumulate
-without automatic cleanup.
+The `scheduler-data` volume retains scheduler and workflow SQLite data.
+`samus-data` retains Samus's profile and applied upgrade IDs. `demo-reports`
+retains manually requested snapshot reports across container replacements.
+Reports accumulate without automatic cleanup.
 
 This demo shares report files through a Docker volume. That report-storage
 arrangement is specific to the local demo; a Kubernetes deployment would
@@ -532,19 +610,21 @@ docker compose -p multi-scheduler-tls-demo \
 
 Always include both Compose files when managing this deployment.
 
-## Kubernetes snapshot demonstration
+## Kubernetes upgrade demonstration
 
-The reusable examples run one scheduler and three snapshot workers in the
-ap-maestro namespace. SQLite remains the default datastore.
+The reusable examples run one scheduler and three required upgrade workers in
+the ap-maestro namespace. The observer deployment starts at zero replicas.
+SQLite remains the default datastore. Each required role has one replica;
+keep its stable worker ID unique.
 
 Before deploying:
 
-- Replace both image references in k8s/base/demo.yaml with an image your cluster
+- Replace all image references in k8s/base/demo.yaml with an image your cluster
   can pull. Build it from this project's Dockerfile for your nodes' architecture.
 - Replace replace-with-rwx-storage-class with a storage class supporting
   ReadWriteMany across nodes.
 - Provide a default storage class suitable for SQLite's filesystem locking.
-  Alternatively, set storageClassName on the scheduler-data claim.
+  Alternatively, set storageClassName on the scheduler-data and samus-data claims.
   Keep SQLite separate from the shared report filesystem.
 - Configure registry credentials in your cluster if the image is private.
 
@@ -572,7 +652,9 @@ Preview and deploy the HTTP/WS example:
 kubectl kustomize k8s
 kubectl apply -k k8s
 kubectl -n ap-maestro rollout status deployment/scheduler
-kubectl -n ap-maestro rollout status deployment/worker
+kubectl -n ap-maestro rollout status deployment/worker-upgrade
+kubectl -n ap-maestro rollout status deployment/worker-explain
+kubectl -n ap-maestro rollout status deployment/worker-complete
 ```
 
 The scheduler Service provides stable DNS and port 8000 within the namespace.
@@ -581,7 +663,7 @@ Workers need no listening ports or Services.
 A running worker Pod does not prove that it has registered.
 Check connected_workers through the scheduler health endpoint.
 
-To use the manual collection and report commands from your machine,
+To use the upgrade and report commands from your machine,
 forward the scheduler port in another terminal:
 
 ```sh
@@ -589,8 +671,9 @@ kubectl -n ap-maestro port-forward service/scheduler 8000:8000
 ```
 
 Use the authenticated http://localhost:8000/scheduler/health,
-POST /scheduler/collections, and GET /scheduler/reports requests shown above.
-Wait for three registered workers before requesting a collection.
+POST /scheduler/upgrades, GET /scheduler/upgrades, and GET /scheduler/samus
+requests shown above. Wait for three registered workers for automatic runs.
+Manual runs can queue while a required worker is offline.
 
 The base example uses HTTP/WS inside the cluster. It does not encrypt
 cluster traffic.
@@ -630,14 +713,14 @@ This enables HTTPS at the ingress and changes workers to WSS.
 Certificate verification remains enabled.
 Ingress-to-scheduler traffic remains HTTP within the cluster.
 
-Check readiness and request a collection:
+Check readiness and request an upgrade:
 
 ```sh
 curl -H "Authorization: Bearer $AP_MAESTRO_API_TOKEN" \
   https://maestro.example.com/scheduler/health
 
 curl -H "Authorization: Bearer $AP_MAESTRO_API_TOKEN" \
-  -X POST https://maestro.example.com/scheduler/collections
+  -X POST https://maestro.example.com/scheduler/upgrades
 ```
 
 Continue managing this deployment with -k k8s/tls.
@@ -649,18 +732,18 @@ Keep the scheduler at one replica. Recreate updates stop the old scheduler
 before starting its replacement during normal deployment updates.
 This is not a highly available scheduler deployment.
 
-Scale workers independently:
+Scale observer workers independently (five observers plus the three required roles):
 
 ```sh
 kubectl -n ap-maestro scale deployment/worker --replicas=5
 ```
 
-Reapplying the example restores its declared count of three workers.
+Reapplying the example restores zero observers and one replica per required role.
 
 Stop the application while retaining its volumes and Secrets:
 
 ```sh
-kubectl -n ap-maestro scale deployment/worker --replicas=0
+kubectl -n ap-maestro scale deployment/worker deployment/worker-upgrade deployment/worker-explain deployment/worker-complete --replicas=0
 kubectl -n ap-maestro scale deployment/scheduler --replicas=0
 ```
 
@@ -860,6 +943,19 @@ APScheduler or legacy tables. The saved payload and all target-worker records
 are committed in one transaction before sending. A database write failure
 prevents dispatch. Workers never access the database directly.
 
+To target particular connected workers, pass their registered IDs:
+
+```python
+receipt = await scheduler.dispatch(
+    {"event": "upgrade.requested"},
+    worker_ids=["worker-upgrade"],
+)
+```
+
+Omitting `worker_ids` keeps broadcast behavior. An explicit list or tuple must
+contain unique, nonempty strings and at least one ID. Unknown or disconnected
+IDs raise `ValueError` before saving or sending the dispatch.
+
 Dispatch targets only workers connected at the call. An empty target set is
 saved with an empty executions list; it does not queue work for future workers.
 The returned BroadcastResult describes socket-send outcomes, not completion.
@@ -949,7 +1045,7 @@ Saved scheduled retries resume after restart; interrupted attempts follow their
 saved unknown-outcome policy. No retries are enabled for older records lacking
 a policy. Retention cleanup and exactly-once execution are not provided.
 
-The snapshot demo keeps its one-attempt default. Its worker recognizes an
+Manual snapshot collections keep their one-attempt default. Its worker recognizes an
 existing report for the same collection/worker ID and returns its path without
 rewriting it. This helps repeated completed snapshots; it does not provide a
 general distributed lock or prevent every concurrent duplicate effect.
@@ -1018,7 +1114,7 @@ attempt tracking even when max_attempts=1, so inspection also includes the saved
 one-attempt policy and history. Existing v2 workers need no code changes.
 Older v1 workers are recorded as unsupported without receiving a timed envelope.
 Without a timeout, existing single-attempt and retry response shapes stay unchanged.
-The snapshot demo's default remains no execution timeout.
+Manual snapshot collections have no execution timeout. Upgrade stages use 30 seconds.
 
 The scheduler adds ap_maestro_deadline_policies and ap_maestro_attempt_deadlines.
 Existing schemas and rows are preserved; untimed requests are not given deadlines.

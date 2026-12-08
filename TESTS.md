@@ -536,3 +536,21 @@ Syntax and git diff --check passed. No existing demo database was used.
 
 This does not establish multiple-scheduler coordination, automatic SQLite data
 migration, PostgreSQL failover, PostgreSQL backup/restore, or a server-version matrix.
+
+
+## Metroid Workflow Demo — Verification
+
+Passed 151 package tests both locally and in the installed-package Docker image.
+Coverage includes targeted dispatch, authenticated upgrade routes, ordered result
+passing, missing-worker resume, terminal failures, observer fan-out, and atomic
+duplicate-safe Samus updates.
+
+The first Docker integration run passed 14 of 15 tests: all 11 snapshot recovery
+checks and the new upgrade chain, scheduler-restart resume, and dynamic-observer
+scenarios. The lost-apply-acknowledgement scenario could not start its injected
+fixture because that worker lacked PYTHONPATH=/app. The test-only override now
+supplies that environment variable. Reverification of that scenario is pending.
+Run-owned containers, volumes, networks, and the temporary image were cleaned up.
+
+Both HTTP and TLS Compose configurations validate; both Kubernetes overlays
+render. Kubernetes cluster runtime has not been tested for this demo.

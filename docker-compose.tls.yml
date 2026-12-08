@@ -26,3 +26,33 @@ services:
     depends_on:
       gateway:
         condition: service_started
+
+  worker-upgrade:
+    environment:
+      SCHEDULER_URL: wss://gateway/scheduler/signals
+      SSL_CERT_FILE: /etc/ap-maestro/ca.crt
+    volumes:
+      - ./demo/tls/ca.crt:/etc/ap-maestro/ca.crt:ro
+    depends_on:
+      gateway:
+        condition: service_started
+
+  worker-explain:
+    environment:
+      SCHEDULER_URL: wss://gateway/scheduler/signals
+      SSL_CERT_FILE: /etc/ap-maestro/ca.crt
+    volumes:
+      - ./demo/tls/ca.crt:/etc/ap-maestro/ca.crt:ro
+    depends_on:
+      gateway:
+        condition: service_started
+
+  worker-complete:
+    environment:
+      SCHEDULER_URL: wss://gateway/scheduler/signals
+      SSL_CERT_FILE: /etc/ap-maestro/ca.crt
+    volumes:
+      - ./demo/tls/ca.crt:/etc/ap-maestro/ca.crt:ro
+    depends_on:
+      gateway:
+        condition: service_started

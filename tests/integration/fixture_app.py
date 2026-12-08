@@ -69,9 +69,25 @@ def run_worker():
     asyncio.run(demo_worker.run())
 
 
+def run_upgrade_worker():
+    import demo_worker
+
+    class HeldUpgradeWorker(demo_worker.UpgradeWorker):
+        async def handle_message(self, message):
+            result = await super().handle_message(message)
+            print("HOLD_UPGRADE_ACK " + message["workflow_id"], flush=True)
+            await asyncio.Event().wait()
+            return result
+
+    demo_worker.UpgradeWorker = HeldUpgradeWorker
+    asyncio.run(demo_worker.run())
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "scheduler":
         run_scheduler()
+    elif sys.argv[1] == "upgrade-worker":
+        run_upgrade_worker()
     elif sys.argv[1] == "worker":
         run_worker()
     else:

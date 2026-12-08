@@ -213,7 +213,7 @@ class Scheduler:
 
     async def dispatch(
         self, message, *, message_id=None, max_attempts=1, retry_delay=5,
-        idempotent=False, retry_unknown=False, execution_timeout=None,
+        idempotent=False, retry_unknown=False, execution_timeout=None, worker_ids=None,
     ):
         if (
             self.role != "scheduler" or self._execution_store is None
@@ -254,7 +254,19 @@ class Scheduler:
             raise ValueError("message_id must be nonempty")
         payload_json = json.dumps(message, allow_nan=False)
         payload = json.loads(payload_json)
-        clients = tuple(self.workers.items())
+        if worker_ids is None:
+            clients = tuple(self.workers.items())
+        else:
+            if (
+                not isinstance(worker_ids, (list, tuple)) or not worker_ids
+                or any(not isinstance(worker_id, str) or not worker_id.strip() for worker_id in worker_ids)
+                or len(set(worker_ids)) != len(worker_ids)
+            ):
+                raise ValueError("worker_ids must be a nonempty list or tuple of unique worker IDs")
+            missing = [worker_id for worker_id in worker_ids if worker_id not in self.workers]
+            if missing:
+                raise ValueError("Workers are not connected: " + ", ".join(missing))
+            clients = tuple((worker_id, self.workers[worker_id]) for worker_id in worker_ids)
         attempt_ids = self._execution_store.create(message_id, payload_json, [
             (
                 worker_id, self._worker_sessions[worker_id],

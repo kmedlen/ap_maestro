@@ -16,3 +16,7 @@ __pycache__/
 .DS_Store
 /RELEASE_README.md
 /release.sh
+/workflows.db
+/workflows.db-*
+/samus.db
+/samus.db-*

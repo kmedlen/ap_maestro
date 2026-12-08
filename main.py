@@ -8,10 +8,11 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from apscheduler.triggers.interval import IntervalTrigger
-from fastapi import HTTPException
+from fastapi import HTTPException, Query
 from pydantic import BaseModel
 
 from ap_maestro import Scheduler
+from demo_metroid import STEPS, UpgradeWorkflow
 
 
 REPORTS_DIR = Path(os.environ.get("REPORTS_DIR", "reports"))
@@ -25,6 +26,7 @@ node = Scheduler(
     host="0.0.0.0",
 )
 ready = False
+workflows = UpgradeWorkflow(node, os.environ.get("WORKFLOW_DB", "workflows.db"))
 
 
 class Collection(BaseModel):
@@ -83,6 +85,54 @@ class DispatchRecord(BaseModel):
     executions: list[ExecutionRecord]
     retry_policy: RetryPolicy | None = None
     execution_timeout: float | None = None
+
+
+class UpgradeRun(BaseModel):
+    workflow_id: UUID
+    status: Literal["queued", "running", "waiting", "completed", "failed"]
+    stage: int
+    current_step: str | None
+    waiting_for: str | None
+    results: dict[str, Any]
+    error: str | None
+    notification_status: Literal["pending", "sent", "skipped"]
+    observer_dispatch_id: UUID | None
+    created_at: datetime
+    updated_at: datetime
+    dispatches: dict[str, DispatchRecord | None] | None = None
+    observer_dispatch: DispatchRecord | None = None
+
+
+@node.router.post("/upgrades", status_code=202, response_model=UpgradeRun, response_model_exclude_unset=True)
+async def request_upgrade():
+    if not ready:
+        raise HTTPException(status_code=503, detail="Scheduler starting")
+    run = workflows.create()
+    return await workflows.inspect(run["workflow_id"])
+
+
+@node.router.get("/upgrades", response_model=list[UpgradeRun], response_model_exclude_unset=True)
+async def list_upgrades(limit: int = Query(default=20, ge=1, le=100)):
+    if not ready:
+        raise HTTPException(status_code=503, detail="Scheduler starting")
+    return workflows.list(limit)
+
+
+@node.router.get("/upgrades/{workflow_id}", response_model=UpgradeRun, response_model_exclude_unset=True)
+async def inspect_upgrade(workflow_id: UUID):
+    if not ready:
+        raise HTTPException(status_code=503, detail="Scheduler starting")
+    run = await workflows.inspect(str(workflow_id))
+    if run is None:
+        raise HTTPException(status_code=404, detail="Unknown upgrade workflow")
+    return run
+
+
+@node.router.get("/samus")
+async def samus_profile():
+    if not ready:
+        raise HTTPException(status_code=503, detail="Scheduler starting")
+    return workflows.profile()
 
 
 @node.router.get("/health")
@@ -163,8 +213,9 @@ async def list_schedules():
 
 
 async def heartbeat():
-    if node.connections:
-        await collect_snapshots()
+    if all(worker_id in node.workers for step, worker_id, event in STEPS) and not workflows.active():
+        run = workflows.create()
+        print(f"Queued Samus upgrade workflow {run['workflow_id']}", flush=True)
 
 
 async def run():
@@ -176,22 +227,27 @@ async def run():
         loop.add_signal_handler(name, stopped.set)
 
     async with node.start():
-        node.scheduler.add_job(
-            heartbeat,
-            IntervalTrigger(
-                seconds=int(os.environ.get(
-                    "COLLECTION_INTERVAL_SECONDS", "30"
-                ))
-            ),
-            id="heartbeat",
-            replace_existing=True,
-            next_run_time=datetime.now(timezone.utc),
-        )
-        ready = True
+        workflows.initialize()
+        workflow_task = asyncio.create_task(workflows.run())
         try:
+            node.scheduler.add_job(
+                heartbeat,
+                IntervalTrigger(
+                    seconds=int(os.environ.get("UPGRADE_INTERVAL_SECONDS", "30"))
+                ),
+                id="heartbeat",
+                replace_existing=True,
+                next_run_time=datetime.now(timezone.utc),
+            )
+            ready = True
             await stopped.wait()
         finally:
             ready = False
+            workflow_task.cancel()
+            try:
+                await workflow_task
+            except asyncio.CancelledError:
+                pass
 
 
 if __name__ == "__main__":

@@ -129,7 +129,7 @@ asyncio.run(smoke())
 """], cwd=work, env=env, check=True, timeout=30)
             checks = work / (label + "-checks")
             checks.mkdir()
-            for name in ("main.py", "demo_worker.py"):
+            for name in ("main.py", "demo_worker.py", "demo_metroid.py"):
                 shutil.copy2(ROOT / name, checks / name)
             shutil.copytree(ROOT / "tests", checks / "tests", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             subprocess.run([
