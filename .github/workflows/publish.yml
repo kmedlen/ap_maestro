@@ -11,7 +11,7 @@ jobs:
   release-build:
     if: >-
       ${{ !github.event.release.prerelease &&
-          endsWith(github.event.release.tag_name, '.0.0') }}
+          endsWith(github.event.release.tag_name, '.0') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
@@ -41,8 +41,8 @@ jobs:
               Path("pyproject.toml").read_text()
           )["project"]["version"]
 
-          if not re.fullmatch(r"v[1-9][0-9]*\.0\.0", tag):
-              raise SystemExit("Expected a major-release tag such as v1.0.0")
+          if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.0", tag):
+              raise SystemExit("Expected a major or minor release tag such as v1.0.0 or v0.1.0")
 
           if tag != f"v{version}":
               raise SystemExit(
