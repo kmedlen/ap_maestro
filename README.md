@@ -8,8 +8,22 @@ Built with APScheduler 3.11.3, FastAPI, and WebSockets.
 From this directory, using Python 3.11 or newer:
 
 ```sh
-pip install .
+uv sync
 ```
+
+For development and release building:
+
+```sh
+uv sync --extra dev
+uv run --extra dev python -B -m unittest discover -s tests -v
+uv run --extra dev python -m build --installer uv
+```
+
+The `[dev]` extra adds the build tool. Tests use Python's standard-library
+unittest runner and remain in the repository. Extras select dependencies;
+they do not install test files. Tests and TESTS.md are excluded from the wheel
+and source distribution. SQLite remains the default, with no optional database
+driver installed by the base or dev installation.
 
 The package is installed from this local project; it is not published to PyPI.
 
@@ -74,9 +88,56 @@ worker = Scheduler(
 The scheduler owns schedules and storage. Its default datastore is
 `sqlite:///scheduler.db`, a file in the working directory.
 
-Use `datastore_url` to choose the SQLite file. PostgreSQL support is planned
-for a later release; SQLite will remain the default.
+Use `datastore_url` to choose the SQLite file or an optional PostgreSQL database.
 Workers use the scheduler's storage indirectly and do not open a database.
+
+### Optional PostgreSQL storage
+
+Install the optional driver in the scheduler environment:
+
+```sh
+uv sync --extra postgres
+# For development with PostgreSQL:
+uv sync --extra dev --extra postgres
+```
+
+For a separate application using a local checkout, use
+`uv add '/path/to/ap-maestro[postgres]'`. Once published, the dependency will be
+`ap-maestro[postgres]`. The extra includes SQLAlchemy 2.x and Psycopg 3 with its
+binary client libraries; it does not install or start a PostgreSQL server.
+Provide an existing database and credentials through deployment configuration:
+
+```python
+import os
+from ap_maestro import Scheduler
+
+scheduler = Scheduler(
+    role="scheduler",
+    datastore_url=os.environ["DATASTORE_URL"],
+)
+```
+
+Use a URL of the form
+`postgresql+psycopg://USER:PASSWORD@HOST:5432/DATABASE`, with URL-encoded credential
+components. For production TLS, configure PostgreSQL certificate verification
+through the driver's connection options, such as `sslmode=verify-full` and the
+appropriate CA certificate. Keep real URLs and credentials outside source control.
+Use the explicit `postgresql+psycopg` driver; plain `postgresql://` can select a
+different driver. A missing Psycopg driver produces an installation message.
+
+The database must exist and the scheduler account needs permission to create
+its tables and indexes. Use a dedicated database or schema. SQLite remains the
+default; workers do not need the postgres extra. Run one scheduler process per
+datastore with either backend. PostgreSQL does not add scheduler leader election
+or make multiple scheduler replicas safe.
+
+Changing datastore_url selects that database; it does not migrate SQLite jobs
+or history. Existing SQLite files are left untouched. Switching back reconnects
+to the previous SQLite data, while PostgreSQL-only records remain in PostgreSQL.
+Use PostgreSQL's own backup/restore tools for that backend; the SQLite procedure
+below applies only to SQLite. Existing Compose and Kubernetes demos still use
+SQLite. PostgreSQL verification targets version 17 with Python 3.12; other server
+versions and database failover are not established by these checks.
 
 ## Standalone scheduler
 
@@ -606,9 +667,39 @@ kubectl -n ap-maestro scale deployment/scheduler --replicas=0
 Do not delete the namespace or persistent volume claims to stop the demo.
 Storage and ingress behavior must be verified on the target cluster.
 
-## Unit tests
+## Tests
 
-After installing the package, run:
+With uv, Docker, and Docker Compose available, run the package and container
+integration suites from the repository root:
+
+```sh
+uv run --no-project --isolated --python 3.12 python -B tests/run_all.py
+```
+
+uv provisions Python 3.12 for the standard-library test runner. The runner builds
+an installed-package image using the existing Dockerfile, runs the package suite
+with networking disabled and a read-only filesystem, then runs eleven container
+integration scenarios. Docker Compose must support `!reset` overrides.
+
+Each scenario starts one scheduler and three workers with disposable SQLite and
+report volumes. No host ports are published. The runner generates a temporary
+API token and removes its own containers, networks, volumes, and image on success
+or failure. It prints container logs and saved execution records when a scenario
+fails. Existing demo resources are not used.
+
+The integration suite covers worker and scheduler crashes, saved execution
+history, transient and permanent failures, retry exhaustion, unknown-outcome
+opt-in, report reuse, deadline expiry, late/stale acknowledgements, and restart
+recovery. TLS, network partitions, long-duration load, and Kubernetes runtime
+remain separate checks documented in [TESTS.md](TESTS.md). The backup/restore
+scenario also verifies recovery into a separate Compose project.
+
+The pull-request workflow in `.github/workflows/tests.yml` runs the same command
+on Ubuntu 24.04 with Python 3.12. This does not test every supported Python version.
+Test fixtures remain outside the installed package. The container recovery runner
+uses the default SQLite installation.
+
+To run only the package suite after installing the package:
 
 ```sh
 python -B -m unittest discover -s tests -v
@@ -618,6 +709,132 @@ The tests use test doubles for network and lifecycle checks, plus real SQLite
 checks for schedule persistence and execution. They cover configuration,
 lifecycle cleanup, broadcasts, connection cleanup, authentication, demo reports,
 and the worker registration and receive loop.
+
+## Release verification
+
+From a repository checkout, verify the distribution artifacts with:
+
+```sh
+uv run --no-project --isolated --python 3.12 python -B tests/verify_distribution.py
+```
+
+The verifier copies build inputs into a temporary directory, builds a source
+archive and a wheel from that archive, and checks that tests and TESTS.md are
+absent. It installs each artifact into its own clean Python 3.12 environment,
+checks optional-dependency metadata and a minimal SQLite scheduler lifecycle,
+and runs the package suite against each installed artifact from outside the
+checkout. Build environments, generated metadata, and artifacts are temporary;
+the checkout's existing environment and package metadata are not rewritten.
+The repository's uv.lock must match pyproject.toml. Package downloads require
+network access or a populated uv cache.
+
+This verifies local artifacts without publishing to PyPI. The container recovery
+suite remains a separate check run with tests/run_all.py.
+
+To also verify the optional PostgreSQL backend, with Docker available:
+
+```sh
+uv run --no-project --isolated --python 3.12 python -B tests/verify_distribution.py --postgres
+```
+
+This starts a disposable PostgreSQL 17 container with a generated password and
+an automatically assigned loopback port. For each artifact it first verifies
+the default SQLite installation, then installs the postgres extra and runs the
+real PostgreSQL storage suite in isolated test schemas. It checks persistence,
+transaction rollback, retries, deadlines, retention, and a terminated database
+connection. The test container and its data are removed afterward. It does not
+connect to a user-supplied database or change the existing demo deployment.
+
+## SQLite backup and restore
+
+For the default Compose deployment, the scheduler database is
+/data/scheduler.db. Use SQLite's [online backup API](https://docs.python.org/3.12/library/sqlite3.html#sqlite3.Connection.backup)
+to create a consistent backup while the scheduler is running. These commands
+require the same Compose files, project name, and environment used to start the
+deployment, including AP_MAESTRO_API_TOKEN. Adjust paths for a custom datastore.
+The example backup filename is overwritten if reused; use distinct filenames
+when keeping multiple recovery points.
+
+```sh
+mkdir -p backups
+docker compose exec -T scheduler python -B - <<'PY'
+from contextlib import closing
+import sqlite3
+
+with closing(sqlite3.connect('file:/data/scheduler.db?mode=ro', uri=True)) as src, closing(sqlite3.connect('/data/scheduler-backup.db')) as dst:
+    src.backup(dst)
+    assert dst.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+    assert dst.execute('PRAGMA foreign_key_check').fetchall() == []
+PY
+docker compose cp scheduler:/data/scheduler-backup.db ./backups/scheduler.db
+```
+
+Copy backups to storage independent of the scheduler's host and volume. The
+/data copy alone does not protect against losing that volume. Report files are
+stored separately and need their own backup if they must survive a disaster.
+
+Restore replaces the target database with the saved recovery point. Save any
+current database you may need, and stop all services before restoring. For a
+new deployment, create the service containers and volumes first with
+`docker compose create`. Use a trusted backup with matching application code,
+dependencies, and importable scheduled-job functions.
+
+```sh
+docker compose stop
+docker compose cp ./backups/scheduler.db scheduler:/data/restore.sqlite
+docker compose run --rm --no-deps -T --entrypoint python scheduler -B - <<'PY'
+from contextlib import closing
+import sqlite3
+
+with closing(sqlite3.connect('file:/data/restore.sqlite?mode=ro', uri=True)) as src, closing(sqlite3.connect('/data/scheduler.db')) as dst:
+    assert src.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+    assert src.execute('PRAGMA foreign_key_check').fetchall() == []
+    src.backup(dst)
+    assert dst.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+    assert dst.execute('PRAGMA foreign_key_check').fetchall() == []
+PY
+docker compose up -d
+```
+
+Continue with `up` only if restoration succeeds. Verify authenticated health,
+saved execution history, expected schedules, and a fresh collection afterward.
+The existing uv test command exercises this procedure in isolated projects,
+including a custom persisted job, retry/deadline metadata, and expired pending
+work. Backups do not include requests created afterward or undo external side
+effects. Restart recovery can mark interrupted work unknown; retrying it can
+repeat effects. Scheduled-job misfire behavior depends on that job's settings.
+Normal retention cleanup also applies to restored history.
+
+These are manual operator commands; the package does not schedule backups or
+manage backup rotation. Keep the original backup until recovery is verified.
+
+## Execution record retention
+
+Execution history is kept for seven days by default. Configure it on the scheduler:
+
+```python
+scheduler = Scheduler(role="scheduler", record_retention_days=30)
+# Use record_retention_days=None to disable automatic cleanup.
+```
+
+record_retention_days accepts positive whole days or None. Cleanup runs on the
+scheduler's first background-loop pass and hourly afterward. It removes a whole
+dispatch only when its creation and every execution's last update are older than
+the cutoff, no execution is pending, and no worker's latest attempt is waiting
+or scheduled for retry. Active work and retries waiting for offline workers can
+therefore remain beyond the retention period. Unknown outcomes without a retry
+are eligible for expiry, along with completed and failed outcomes.
+
+Deletion includes payloads, results, errors, attempts, retry policies, and deadline
+metadata in one transaction. Cleanup errors are logged; retry processing continues
+and cleanup is attempted again the next hour. Workers do not perform cleanup.
+Scheduled jobs, legacy tables, and report files are untouched. Deleting rows makes
+SQLite space reusable; it does not automatically shrink the database file.
+
+Once history expires, get_dispatch() returns None, the demo execution endpoint
+returns 404, and that message ID can be used again. Late acknowledgements for
+deleted history are ignored. Export records before expiry if you need longer
+incident or audit history. No new tables or dependencies are required.
 
 ## Durable dispatch and acknowledgements
 
@@ -656,9 +873,11 @@ contents remain in the shared filesystem; the database stores execution
 metadata and any JSON result returned by a handler.
 
 If the handler or result serialization raises, the worker attempts to report
-the failure and re-raises the original exception. Error text is saved when the
-acknowledgement reaches the scheduler. Acknowledgement sends use send_timeout.
-If the acknowledgement cannot reach the scheduler, the outcome may be unknown.
+the failure. Untimed, single-attempt messages preserve the original exception
+propagation. Messages with retries or a deadline use v2 tracking; a successfully
+reported handler failure keeps the worker connected. Error text is saved when the acknowledgement
+reaches the scheduler. Acknowledgement sends use send_timeout. If an
+acknowledgement cannot reach the scheduler, the outcome may be unknown.
 
 | Status | Meaning |
 | --- | --- |
@@ -672,19 +891,157 @@ acknowledgements cannot overwrite completed or failed outcomes. A valid late
 acknowledgement on the original connection can resolve an unknown outcome.
 A new connection cannot acknowledge an old connection's execution.
 
-attempts is 1 in this version. There are no automatic retries, execution
-deadlines, or record cleanup. A connected worker can leave a request pending
-indefinitely. Records accumulate until explicitly managed outside this API.
-This is execution tracking, not exactly-once execution or durable result replay.
-Keep one scheduler process and replica with SQLite. Database operations follow
-the existing synchronous SQLAlchemy backend; durable throughput has not been
-established by the earlier broadcast load test.
+Dispatch defaults to one attempt with no execution timeout. Without an explicit
+timeout, a connected worker can leave a request pending indefinitely. There is
+no record cleanup; records accumulate until explicitly managed outside this API. Keep one scheduler
+process and replica with SQLite. Database operations follow the existing
+synchronous SQLAlchemy backend; durable throughput has not been established
+by the earlier broadcast load test.
+
+### Bounded retries
+
+A failed retry claim is logged and skipped without consuming another attempt.
+Other successfully committed attempts in the batch are still sent. The failed
+claim remains eligible for a later pass. See TESTS.md for verification results.
+
+The implemented opt-in API is:
+
+```python
+receipt = await scheduler.dispatch(
+    {"event": "reports.requested", "report_id": 42},
+    message_id="report-request-42",
+    max_attempts=3,
+    retry_delay=5,
+    idempotent=True,
+    retry_unknown=False,
+)
+```
+
+max_attempts includes the initial attempt and must be a positive integer.
+retry_delay must be positive and finite. More than one attempt requires
+idempotent=True; this is the caller's assertion that repeated execution is safe,
+not something the framework can prove. Include a stable idempotency key in the
+payload if the handler needs one; envelope IDs are not passed to the handler.
+
+Reported failures are eligible for retries under the saved policy. Unknown
+outcomes require retry_unknown=True. Such work might already have completed,
+and retrying can overlap earlier work. Unsupported workers are not retried.
+Each retry has a unique attempt ID, echoed in its acknowledgement. Stale or
+missing attempt IDs cannot complete a newer retry attempt.
+
+The scheduler checks due retries once per second. Each attempt is committed
+before sending. Retries target the originally assigned worker ID; configure
+stable worker IDs across restarts. An unavailable worker does not consume
+another attempt, but can leave a retry waiting indefinitely. The limit bounds
+attempts, not total waiting time. Workers with different IDs are not substitutes.
+
+Retry-enabled inspection responses add retry_policy, retry_state, next_retry_at,
+and attempt_history. Existing single-attempt responses keep their original
+shape. Execution status retains pending/completed/failed/unknown; retry state
+separately shows waiting/scheduled/completed/exhausted/not_retryable. A failed
+execution can be scheduled for another attempt; check retry_state to determine
+whether retries are exhausted. Unknown remains an uncertain outcome even when
+its retry budget is exhausted.
+
+Policies and histories are saved in ap_maestro_retry_policies and
+ap_maestro_execution_attempts. Existing table schemas and records are preserved.
+Saved scheduled retries resume after restart; interrupted attempts follow their
+saved unknown-outcome policy. No retries are enabled for older records lacking
+a policy. Retention cleanup and exactly-once execution are not provided.
+
+The snapshot demo keeps its one-attempt default. Its worker recognizes an
+existing report for the same collection/worker ID and returns its path without
+rewriting it. This helps repeated completed snapshots; it does not provide a
+general distributed lock or prevent every concurrent duplicate effect.
+
+### Execution deadlines
+
+Optionally bound how long each attempt waits for an acknowledgement:
+
+```python
+receipt = await scheduler.dispatch(
+    {"event": "reports.requested", "report_id": 42},
+    execution_timeout=30,
+)
+```
+
+execution_timeout defaults to None. A configured value must be a positive,
+finite number of seconds that can be represented as a UTC deadline. It is set
+per dispatch and applied independently to each attempt. The budget starts when
+the attempt is recorded, before sending, and includes network and worker queueing.
+Each retry gets a fresh deadline; the original deadline is retained in history.
+
+| Setting | Scope |
+| --- | --- |
+| Scheduler(send_timeout=5) | Bounds socket sends and connection-close operations. |
+| dispatch(execution_timeout=30) | Bounds the pending acknowledgement period for each recorded attempt. |
+
+The scheduler checks expiry once per second, subject to event-loop and database
+delays. This is not a hard real-time guarantee. dispatch() still returns a send
+receipt; expiry does not raise a timeout exception in its caller.
+
+Expiry transactionally records unknown with error "Execution deadline exceeded"
+and a timed_out_at timestamp. It does not disconnect the worker, cancel its
+handler, or remove messages already queued for processing. The original work
+may still finish or overlap later attempts.
+
+A valid late acknowledgement can resolve the current attempt to completed or
+failed. The deadline and timed_out_at remain in both the latest execution and
+attempt history. A completed record with timed_out_at means its outcome became
+known after exceeding the deadline. Stale attempt IDs cannot settle a newer
+attempt or cause its deadline to be recorded through an invalid acknowledgement.
+Completed and failed outcomes are not overwritten by expiry polling.
+
+To retry an uncertain timed-out attempt, explicitly enable both retries and
+unknown-outcome retries for a handler whose repeated execution is safe:
+
+```python
+receipt = await scheduler.dispatch(
+    {"event": "reports.requested", "report_id": 42},
+    execution_timeout=30,
+    max_attempts=3,
+    retry_delay=5,
+    idempotent=True,
+    retry_unknown=True,
+)
+```
+
+Leaving retry_unknown=False prevents automatic retries of timeout uncertainty,
+even when the attempt budget has room. A later failure acknowledgement is a
+known failure and follows the existing failure-retry policy. Waiting for a
+missing worker before claiming a retry can still be indefinite: this setting
+is a per-attempt deadline, not an overall request deadline.
+
+Deadline-enabled inspection responses include execution_timeout plus deadline_at
+and timed_out_at on the latest execution and each timed attempt. They use v2
+attempt tracking even when max_attempts=1, so inspection also includes the saved
+one-attempt policy and history. Existing v2 workers need no code changes.
+Older v1 workers are recorded as unsupported without receiving a timed envelope.
+Without a timeout, existing single-attempt and retry response shapes stay unchanged.
+The snapshot demo's default remains no execution timeout.
+
+The scheduler adds ap_maestro_deadline_policies and ap_maestro_attempt_deadlines.
+Existing schemas and rows are preserved; untimed requests are not given deadlines.
+Initial policy, attempt, and deadline writes commit before sending. Expiry commits
+before retry claims; a database failure during expiry prevents retry claims in
+that pass. It cannot falsely record a timeout without its timestamp.
+
+On startup, an already-expired pending deadline is recorded before generic
+restart interruption. Explicitly timed attempts missing deadline metadata are
+reconstructed from their saved start time and timeout policy, including attempts
+written by an older retry version. Other interrupted attempts retain the existing
+unknown-outcome behavior. Original deadlines are not extended by restart.
+
+Rolling back to an older application keeps the added tables but stops enforcing
+deadlines. Older callers also cannot pass the new parameter. Preserve the database
+for a later upgrade; the stored timeout policies and attempt start times allow
+reconstruction. Retention cleanup and exactly-once execution remain separate work.
 
 ### Compatibility and rollout
 
 broadcast() keeps its existing payload and transient-send behavior. Upgraded
-workers advertise dispatch.v1 and still process ordinary broadcasts from older
-schedulers. The ap_maestro.* event names are reserved for protocol messages.
+workers advertise dispatch.v1 and dispatch.v2 and still process ordinary
+broadcasts from older schedulers. The ap_maestro.* event names are reserved for protocol messages.
 
 Upgrade workers before switching callers to dispatch(). Older workers remain
 connected, but durable dispatch records them as failed with an unsupported
@@ -694,7 +1051,12 @@ The demo now uses dispatch() for snapshot collections without changing the
 POST response. Restart the single scheduler on its existing database volume
 to create the additional tables. No backfill or automatic replay is performed.
 Rolling back the application leaves the new tables intact; older application
-code ignores them, and existing report files remain unchanged.
+code ignores them, and existing report files remain unchanged. Retry-enabled
+dispatches require dispatch.v2-capable workers. Upgrade workers first; v1
+workers still handle ordinary broadcasts and single-attempt dispatches.
+Rolling back to the pre-retry version disables retry processing while retaining
+its metadata. A later upgrade reconciles the current attempt with the saved
+execution status before resuming eligible retries.
 
 ## Connection health and delivery results
 
@@ -797,12 +1159,15 @@ completion of in-flight async jobs, which may be cancelled.
 
 See [TESTS.md](TESTS.md) for scenarios, observed results, and limitations.
 These are local test results, not a production-readiness certification.
-Except for the current package suite and durable-dispatch row, the runtime
-results below predate durable dispatch and do not benchmark its throughput.
+Except for the current package suite and durable-dispatch/retry/deadline rows,
+the runtime results below predate durable dispatch and do not benchmark its throughput.
 
 | Check | Result |
 | --- | --- |
-| Current package suite | 80 tests passed. |
+| Current package suite | 136 tests passed, including missing-driver, retention, deadline, and partial-batch claim-failure regressions. |
+| Repeatable container suite | Eleven integration tests passed through the uv runner, including SQLite backup/restore into a separate deployment; run-owned resources were removed. GitHub execution awaits a pushed pull request. |
+| Execution deadlines | Six container checks passed: live-worker expiry, late results, retry opt-in, fresh deadlines, startup recovery, and database integrity. |
+| Bounded retries | Six container scenarios passed; the corrected partial-batch fault check also passed. |
 | Durable dispatch | Real containers verified success, saved write errors, legacy-worker handling, interruption outcomes, and history across scheduler restart. |
 | Worker and scheduler crashes | Workers reconnected; report collection recovered. |
 | Async and blocking handlers | Other workers remained responsive; blocking caused a detectable disconnect and recovery. |
@@ -813,9 +1178,11 @@ results below predate durable dispatch and do not benchmark its throughput.
 | Compose HTTPS/WSS | Certificate validation, authentication, and gateway reconnection passed. |
 | Kubernetes | Manifests render; runtime checks unavailable because no cluster context is configured. |
 
-A failed report write terminates the worker. HTTP 202 does not acknowledge
-completion, and failed reports are not replayed. Restarts alone do not recover
-lost signals. Blocking handlers can continue running after their connection
+A failed report write terminates a worker processing an untimed, single-attempt
+message. With retries or a deadline configured, reporting a handler failure keeps
+the worker connected.
+HTTP 202 does not acknowledge completion. Repetition requires an explicit retry
+policy; it does not guarantee recovery of a missing report. Blocking handlers can continue running after their connection
 has been removed; use nonblocking async work or offload blocking work.
 
 The approximately 30-second load run exercised a growing backlog and its drain.
@@ -828,25 +1195,28 @@ when socket buffers saturate. These checks do not prove exactly-once execution.
 - [x] Verify local Compose HTTPS/WSS, authentication, and gateway reconnection.
 - [x] Run local crash, slow/blocking handler, network-loss, report-storage failure, and finite-load checks.
 - [x] Verify a custom persisted job survives a scheduler crash before its due time.
+- [x] Verify SQLite backup and restore in a separate deployment, including persisted jobs and execution history.
 - [ ] Verify Kubernetes runtime storage, ingress/TLS, and Pod replacement on a target cluster.
 - [x] Verify durable-dispatch acknowledgements, saved failures, and interrupted executions across restart.
 - [ ] Run extended soak and socket-buffer saturation tests for the target workload, including durable dispatch.
-- [ ] Add bounded retries for durable executions as a separate change.
-- [ ] Add optional PostgreSQL support as a `[postgres]` extra, keeping SQLite as the default.
-- [ ] Add a `[dev]` extra for test/development dependencies and document installation with uv.
-  Keep `TESTS.md` and test files out of the installed distribution.
+- [x] Verify bounded retries and recovery from partial-batch claim failures.
+- [x] Verify opt-in execution deadlines, late acknowledgements, and expiry across restart.
+- [x] Add optional PostgreSQL support as a `[postgres]` extra, keeping SQLite as the default.
+- [x] Verify the `[dev]` extra, uv development commands, and exclusion of tests from distributions.
+- [x] Verify clean wheel/source installations and the minimal scheduler example.
 
-The extras and uv installation workflow above are planned, not implemented.
+Development packaging, release verification, and optional datastore verification
+results are recorded in TESTS.md.
 
 ## Current limits
 
-Run one scheduler process and one scheduler replica with SQLite.
-Workers can scale independently.
+Run one scheduler process and one scheduler replica per datastore with SQLite
+or PostgreSQL. Workers can scale independently.
 
 broadcast() sends transient signals to connected workers without completion
-acknowledgements or replay. dispatch() saves requests and worker acknowledgements,
-but does not retry or replay work automatically. A saved failure or unknown
-outcome does not guarantee recovery of a missing report.
+acknowledgements or replay. dispatch() defaults to one attempt. Automatic
+retries require an explicit saved policy and the caller's idempotence assertion.
+A saved failure or unknown outcome does not guarantee recovery of a missing report.
 
 Each Scheduler instance owns its router and connections. Broadcast sends
 run concurrently, with a configurable `send_timeout` of five seconds per

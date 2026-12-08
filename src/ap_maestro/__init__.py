@@ -1,11 +1,14 @@
 import asyncio
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import json
 import logging
+import math
 import os
 import secrets
 import socket
+from time import monotonic
 from uuid import uuid4
 
 from apscheduler.events import EVENT_SCHEDULER_SHUTDOWN
@@ -72,6 +75,7 @@ class Scheduler:
         send_timeout=5,
         worker_id=None,
         api_token=None,
+        record_retention_days=7,
     ):
         if role not in ("scheduler", "worker"):
             raise ValueError("role must be 'scheduler' or 'worker'")
@@ -86,6 +90,18 @@ class Scheduler:
         ):
             raise ValueError("worker_id must be a nonempty string")
 
+        if record_retention_days is not None:
+            if (
+                isinstance(record_retention_days, bool)
+                or not isinstance(record_retention_days, int)
+                or record_retention_days <= 0
+            ):
+                raise ValueError("record_retention_days must be a positive integer or None")
+            try:
+                datetime.now(timezone.utc) - timedelta(days=record_retention_days)
+            except OverflowError as exc:
+                raise ValueError("record_retention_days is too large") from exc
+
         self.role = role
         self.datastore_url = datastore_url
         self.scheduler_url = scheduler_url
@@ -97,12 +113,14 @@ class Scheduler:
             else port
         )
         self.send_timeout = send_timeout
+        self.record_retention_days = record_retention_days
         self.scheduler = None
         self.connections = set()
         self.worker_id = worker_id or socket.gethostname()
         self.workers = {}
         self._worker_sessions = {}
         self._dispatch_workers = set()
+        self._retry_workers = set()
         self._execution_store = None
         self._api_token = (
             os.environ.get("AP_MAESTRO_API_TOKEN")
@@ -193,33 +211,68 @@ class Scheduler:
 
         return outcome
 
-    async def dispatch(self, message, *, message_id=None):
+    async def dispatch(
+        self, message, *, message_id=None, max_attempts=1, retry_delay=5,
+        idempotent=False, retry_unknown=False, execution_timeout=None,
+    ):
         if (
             self.role != "scheduler" or self._execution_store is None
             or self.scheduler is None or not self.scheduler.running
         ):
             raise RuntimeError("dispatch requires a running scheduler")
+        if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+            raise ValueError("max_attempts must be a positive integer")
+        if (
+            isinstance(retry_delay, bool) or not isinstance(retry_delay, (int, float))
+            or not math.isfinite(retry_delay) or retry_delay <= 0
+        ):
+            raise ValueError("retry_delay must be positive and finite")
+        if not isinstance(idempotent, bool) or not isinstance(retry_unknown, bool):
+            raise ValueError("idempotent and retry_unknown must be booleans")
+        if max_attempts > 1 and not idempotent:
+            raise ValueError("retries require idempotent=True")
+        if execution_timeout is not None:
+            try:
+                if (
+                    isinstance(execution_timeout, bool)
+                    or not isinstance(execution_timeout, (int, float))
+                    or not math.isfinite(execution_timeout) or execution_timeout <= 0
+                ):
+                    raise ValueError
+                datetime.now(timezone.utc) + timedelta(seconds=execution_timeout)
+            except (OverflowError, ValueError):
+                raise ValueError(
+                    "execution_timeout must be positive, finite and representable"
+                ) from None
+        retry_policy = None if max_attempts == 1 and execution_timeout is None else {
+            "max_attempts": max_attempts, "retry_delay": retry_delay,
+            "idempotent": idempotent, "retry_unknown": retry_unknown,
+        }
+        capable = self._retry_workers if retry_policy else self._dispatch_workers
         message_id = str(uuid4()) if message_id is None else str(message_id)
         if not message_id.strip():
             raise ValueError("message_id must be nonempty")
         payload_json = json.dumps(message, allow_nan=False)
         payload = json.loads(payload_json)
         clients = tuple(self.workers.items())
-        self._execution_store.create(message_id, payload_json, [
+        attempt_ids = self._execution_store.create(message_id, payload_json, [
             (
                 worker_id, self._worker_sessions[worker_id],
-                worker_id in self._dispatch_workers,
+                worker_id in capable,
             )
             for worker_id, websocket in clients
-        ])
+        ], retry_policy=retry_policy, execution_timeout=execution_timeout)
         outcome = BroadcastResult(message_id=message_id)
         supported = []
         for worker_id, websocket in clients:
-            if worker_id in self._dispatch_workers:
+            if worker_id in capable:
                 supported.append((worker_id, websocket))
             else:
                 outcome.failed_for[worker_id] = (
-                    "Worker does not support durable dispatch"
+                    "Worker does not support dispatch.v2 deadlines"
+                    if execution_timeout is not None else
+                    "Worker does not support dispatch.v2 retries" if retry_policy
+                    else "Worker does not support durable dispatch"
                 )
         envelope = {
             "event": "ap_maestro.dispatch",
@@ -229,7 +282,10 @@ class Scheduler:
         try:
             results = await asyncio.gather(*(
                 asyncio.wait_for(
-                    websocket.send_json(envelope), timeout=self.send_timeout
+                    websocket.send_json(
+                        {**envelope, "attempt_id": attempt_ids[worker_id]}
+                        if retry_policy else envelope
+                    ), timeout=self.send_timeout
                 )
                 for worker_id, websocket in supported
             ), return_exceptions=True)
@@ -255,6 +311,59 @@ class Scheduler:
             except Exception:
                 logger.exception("Failed to record interrupted dispatch")
             raise
+
+    async def _retry_due(self):
+        self._execution_store.expire_due()
+        self._execution_store.reconcile_connections(self._worker_sessions.values())
+        sends = []
+        for retry in self._execution_store.due_retries():
+            worker_id = retry["worker_id"]
+            websocket = self.workers.get(worker_id)
+            if websocket is None or worker_id not in self._retry_workers:
+                continue
+            try:
+                envelope = self._execution_store.claim_retry(
+                    retry["message_id"], worker_id, retry["attempt_number"],
+                    self._worker_sessions[worker_id],
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to save retry attempt for %s/%s",
+                    retry["message_id"], worker_id,
+                )
+                continue
+            if envelope is not None:
+                sends.append((worker_id, websocket, envelope))
+        results = await asyncio.gather(*(
+            asyncio.wait_for(websocket.send_json(envelope), timeout=self.send_timeout)
+            for worker_id, websocket, envelope in sends
+        ), return_exceptions=True)
+        for (worker_id, websocket, envelope), result in zip(sends, results):
+            if isinstance(result, BaseException):
+                reason = str(result) or type(result).__name__
+                await self._disconnect(worker_id, websocket, reason, close=True)
+                await self._notify(
+                    self.handle_delivery_failed, worker_id, envelope["message_id"], reason
+                )
+
+    async def _retry_loop(self):
+        next_cleanup = 0
+        while True:
+            try:
+                await self._retry_due()
+            except Exception:
+                logger.exception("Durable retry processing failed")
+            now = monotonic()
+            if self.record_retention_days is not None and now >= next_cleanup:
+                next_cleanup = now + 3600
+                try:
+                    cutoff = (datetime.now(timezone.utc) - timedelta(
+                        days=self.record_retention_days
+                    )).isoformat()
+                    self._execution_store.purge(cutoff)
+                except Exception:
+                    logger.exception("Execution record cleanup failed")
+            await asyncio.sleep(1)
 
     async def get_dispatch(self, message_id):
         if (
@@ -289,6 +398,7 @@ class Scheduler:
         self.connections.discard(websocket)
         connection_id = self._worker_sessions.pop(worker_id, None)
         self._dispatch_workers.discard(worker_id)
+        self._retry_workers.discard(worker_id)
         if self._execution_store is not None and connection_id is not None:
             try:
                 self._execution_store.interrupt(
@@ -352,6 +462,8 @@ class Scheduler:
             capabilities = registration.get("capabilities")
             if isinstance(capabilities, list) and "dispatch.v1" in capabilities:
                 self._dispatch_workers.add(worker_id)
+            if isinstance(capabilities, list) and "dispatch.v2" in capabilities:
+                self._retry_workers.add(worker_id)
             self.connections.add(websocket)
             logger.info("Worker %s connected", worker_id)
 
@@ -380,6 +492,7 @@ class Scheduler:
                         "failed" if failed else "completed",
                         result=None if failed else message.get("result"),
                         error=message["error"] if failed else None,
+                        attempt_id=message.get("attempt_id"),
                     )
                 logger.debug(
                     "Message received from worker %s", worker_id
@@ -464,7 +577,17 @@ class Scheduler:
                 "AP_MAESTRO_API_TOKEN or api_token"
             )
         if self.role == "scheduler":
-            store = SQLAlchemyJobStore(url=self.datastore_url)
+            try:
+                store = SQLAlchemyJobStore(url=self.datastore_url)
+            except ModuleNotFoundError as exc:
+                if exc.name in ("psycopg", "psycopg2"):
+                    raise ImportError(
+                        "PostgreSQL requires the postgres extra: install "
+                        "'ap-maestro[postgres]' with uv, then use a "
+                        "postgresql+psycopg:// datastore URL. "
+                        "The PostgreSQL server must be provided separately."
+                    ) from None
+                raise
             try:
                 execution_store = ExecutionStore(store.engine)
                 execution_store.initialize()
@@ -486,11 +609,16 @@ class Scheduler:
                 raise
 
             try:
-                if self.serve:
-                    async with self._serve():
+                async with (self._serve() if self.serve else nullcontext()):
+                    retry_task = asyncio.create_task(self._retry_loop())
+                    try:
                         yield self
-                else:
-                    yield self
+                    finally:
+                        retry_task.cancel()
+                        try:
+                            await retry_task
+                        except asyncio.CancelledError:
+                            pass
             finally:
                 try:
                     execution_store.interrupt(

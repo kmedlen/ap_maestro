@@ -169,7 +169,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             json.loads(websocket.send.await_args.args[0]),
             {
                 "event": "worker.ready", "worker": "reports-1",
-                "capabilities": ["dispatch.v1"],
+                "capabilities": ["dispatch.v1", "dispatch.v2"],
             },
         )
 

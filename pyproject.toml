@@ -15,5 +15,9 @@ dependencies = [
     "websockets>=14,<16",
 ]
 
+[project.optional-dependencies]
+dev = ["build>=1.2,<2"]
+postgres = ["sqlalchemy>=2,<3", "psycopg[binary]>=3.2,<4"]
+
 [tool.setuptools.packages.find]
 where = ["src"]

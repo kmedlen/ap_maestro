@@ -108,3 +108,22 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
 
             await worker.handle_message({"event": "unrelated"})
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+    async def test_repeated_snapshot_preserves_completed_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict("os.environ", {"REPORTS_DIR": directory}):
+                worker = SnapshotWorker()
+            message = {
+                "event": "snapshot.requested", "collection_id": str(uuid4()),
+                "requested_at": "2026-12-07T12:00:00+00:00",
+            }
+            with patch("builtins.print"):
+                first = await worker.handle_message(message)
+            path = Path(first["report_path"])
+            contents = path.read_bytes()
+            modified = path.stat().st_mtime_ns
+            with patch("demo_worker.platform.python_version", side_effect=AssertionError("report regenerated")):
+                repeated = await worker.handle_message(message)
+            self.assertEqual(repeated, first)
+            self.assertEqual(path.read_bytes(), contents)
+            self.assertEqual(path.stat().st_mtime_ns, modified)

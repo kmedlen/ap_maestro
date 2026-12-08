@@ -30,6 +30,11 @@ class SnapshotWorker(Scheduler):
             return
 
         collection_id = str(UUID(message["collection_id"]))
+        destination = self.reports_dir / (
+            f"{collection_id}-{self.worker_id}.json"
+        )
+        if destination.exists():
+            return {"report_path": str(destination)}
         report = {
             "collection_id": collection_id,
             "worker_id": self.worker_id,
@@ -41,9 +46,6 @@ class SnapshotWorker(Scheduler):
         }
 
         self.reports_dir.mkdir(parents=True, exist_ok=True)
-        destination = self.reports_dir / (
-            f"{collection_id}-{self.worker_id}.json"
-        )
         temporary = destination.with_suffix(".tmp")
         temporary.write_text(json.dumps(report, indent=2) + "\n")
         temporary.replace(destination)

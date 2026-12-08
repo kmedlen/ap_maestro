@@ -1,0 +1,17 @@
+/demo/tls/
+/.idea/
+/.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+/build/
+/dist/
+/scheduler.db
+/scheduler.db-*
+/reports/
+/backups/
+/.env
+/.env.*
+!/.env.example
+.DS_Store
+/RELEASE_README.md

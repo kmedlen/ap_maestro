@@ -307,3 +307,69 @@ class AuthenticationTests(unittest.IsolatedAsyncioTestCase):
         contract = app.openapi()["paths"]["/scheduler/collections/{collection_id}/executions"]["get"]
         self.assertTrue({"200", "401", "404", "422"}.issubset(contract["responses"]))
         self.assertEqual(contract["responses"]["200"]["content"]["application/json"]["schema"]["$ref"], "#/components/schemas/DispatchRecord")
+
+    async def test_retry_inspection_fields_are_optional_and_typed(self):
+        collection_id = "f0efc040-6d69-4f57-8655-e3d75625e639"
+        record = {
+            "message_id": collection_id, "payload": {"key": "stable"},
+            "created_at": "2026-12-07T12:00:00Z",
+            "retry_policy": {"max_attempts": 3, "retry_delay": 5.0, "idempotent": True, "retry_unknown": False},
+            "executions": [{
+                "worker_id": "worker-1", "status": "failed", "attempts": 3,
+                "result": None, "error": "permanent failure",
+                "updated_at": "2026-12-07T12:00:10Z",
+                "retry_state": "exhausted", "next_retry_at": None,
+                "attempt_history": [{
+                    "attempt_number": 3, "attempt_id": "unique-attempt",
+                    "status": "failed", "result": None, "error": "permanent failure",
+                    "started_at": "2026-12-07T12:00:09Z", "finished_at": "2026-12-07T12:00:10Z",
+                }],
+            }],
+        }
+        app = FastAPI()
+        app.include_router(demo.node.router, prefix="/scheduler")
+        with (
+            patch.object(demo.node, "_api_token", "test-only-token"),
+            patch.object(demo.node, "get_dispatch", new_callable=AsyncMock, return_value=record),
+        ):
+            response = await self._call(app, path="/scheduler/collections/" + collection_id + "/executions", authorization="Bearer test-only-token")
+        self.assertEqual(response[0]["status"], 200)
+        body = b"".join(item.get("body", b"") for item in response)
+        self.assertEqual(json.loads(body), record)
+        schema = app.openapi()["components"]["schemas"]
+        self.assertIn("RetryPolicy", schema)
+        self.assertIn("ExecutionAttempt", schema)
+
+    async def test_deadline_inspection_fields_are_optional_and_typed(self):
+        collection_id = "f0efc040-6d69-4f57-8655-e3d75625e639"
+        attempt = {
+            "attempt_number": 1, "attempt_id": "deadline-attempt", "status": "unknown",
+            "result": None, "error": "Execution deadline exceeded",
+            "started_at": "2026-12-07T12:00:00Z", "finished_at": "2026-12-07T12:00:06Z",
+            "deadline_at": "2026-12-07T12:00:05Z", "timed_out_at": "2026-12-07T12:00:06Z",
+        }
+        record = {
+            "message_id": collection_id, "payload": {"key": "stable"},
+            "created_at": "2026-12-07T12:00:00Z", "execution_timeout": 5.0,
+            "retry_policy": {"max_attempts": 1, "retry_delay": 5.0, "idempotent": False, "retry_unknown": False},
+            "executions": [{
+                "worker_id": "worker-1", "status": "unknown", "attempts": 1,
+                "result": None, "error": "Execution deadline exceeded",
+                "updated_at": "2026-12-07T12:00:06Z", "retry_state": "not_retryable",
+                "next_retry_at": None, "attempt_history": [attempt],
+                "deadline_at": attempt["deadline_at"], "timed_out_at": attempt["timed_out_at"],
+            }],
+        }
+        app = FastAPI()
+        app.include_router(demo.node.router, prefix="/scheduler")
+        with (
+            patch.object(demo.node, "_api_token", "test-only-token"),
+            patch.object(demo.node, "get_dispatch", new_callable=AsyncMock, return_value=record),
+        ):
+            response = await self._call(app, path="/scheduler/collections/" + collection_id + "/executions", authorization="Bearer test-only-token")
+        self.assertEqual(response[0]["status"], 200)
+        body = b"".join(item.get("body", b"") for item in response)
+        self.assertEqual(json.loads(body), record)
+        schemas = app.openapi()["components"]["schemas"]
+        self.assertIn("execution_timeout", schemas["DispatchRecord"]["properties"])
+        self.assertIn("timed_out_at", schemas["ExecutionAttempt"]["properties"])

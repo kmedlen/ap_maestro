@@ -45,12 +45,44 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
         node = Scheduler(role="scheduler")
         self.assertEqual(node.datastore_url, "sqlite:///scheduler.db")
 
+    def test_record_retention_configuration(self):
+        self.assertEqual(self.node.record_retention_days, 7)
+        self.assertEqual(Scheduler(role="scheduler", record_retention_days=30).record_retention_days, 30)
+        self.assertIsNone(Scheduler(role="scheduler", record_retention_days=None).record_retention_days)
+        for days in (0, -1, True, 1.5, "7", float("inf"), 10 ** 20):
+            with self.subTest(days=days):
+                with self.assertRaisesRegex(ValueError, "record_retention_days"):
+                    Scheduler(role="scheduler", record_retention_days=days)
+
     def test_custom_datastore(self):
         node = Scheduler(
             role="scheduler",
             datastore_url="sqlite:///custom.db",
         )
         self.assertEqual(node.datastore_url, "sqlite:///custom.db")
+
+    async def test_missing_postgres_driver_explains_extra_and_url(self):
+        for driver in ("psycopg", "psycopg2"):
+            with self.subTest(driver=driver):
+                node = Scheduler(role="scheduler", datastore_url="postgresql+psycopg://user:private-value@database/maestro")
+                with patch.object(package, "SQLAlchemyJobStore", side_effect=ModuleNotFoundError(name=driver)):
+                    with self.assertRaises(ImportError) as raised:
+                        async with node.start():
+                            self.fail("Missing driver must prevent startup")
+                message = str(raised.exception)
+                self.assertIn("ap-maestro[postgres]", message)
+                self.assertIn("postgresql+psycopg://", message)
+                self.assertIn("provided separately", message)
+                self.assertNotIn("private-value", message)
+                self.assertIsNone(node._execution_store)
+
+    async def test_unrelated_missing_module_error_is_preserved(self):
+        error = ModuleNotFoundError(name="unrelated_dependency")
+        with patch.object(package, "SQLAlchemyJobStore", side_effect=error):
+            with self.assertRaises(ModuleNotFoundError) as raised:
+                async with self.node.start():
+                    self.fail("Missing dependency must prevent startup")
+        self.assertIs(raised.exception, error)
 
     def test_invalid_roles_are_rejected(self):
         for role in ("", None, "both"):
@@ -258,7 +290,7 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
                     registration,
                     {
                         "event": "worker.ready", "worker": "worker-1",
-                        "capabilities": ["dispatch.v1"],
+                        "capabilities": ["dispatch.v1", "dispatch.v2"],
                     },
                 )
                 output.assert_called_once_with(

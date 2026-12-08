@@ -38,7 +38,7 @@ async def main(
             await websocket.send(json.dumps({
                 "event": "worker.ready",
                 "worker": worker_id,
-                "capabilities": ["dispatch.v1"],
+                "capabilities": ["dispatch.v1", "dispatch.v2"],
             }))
             async for message in websocket:
                 try:
@@ -58,6 +58,12 @@ async def main(
                         or not message_id.strip() or "payload" not in decoded
                     ):
                         raise ValueError("Invalid durable dispatch envelope")
+                    attempt_id = decoded.get("attempt_id")
+                    if "attempt_id" in decoded and (
+                        not isinstance(attempt_id, str) or not attempt_id.strip()
+                    ):
+                        raise ValueError("Invalid durable attempt ID")
+                    attempt = {} if attempt_id is None else {"attempt_id": attempt_id}
                     try:
                         if handle_message is None:
                             print(f"Received: {decoded['payload']}", flush=True)
@@ -68,6 +74,7 @@ async def main(
                             "event": "ap_maestro.completed",
                             "message_id": message_id,
                             "result": result,
+                            **attempt,
                         }, allow_nan=False)
                     except Exception as exc:
                         try:
@@ -75,11 +82,19 @@ async def main(
                                 "event": "ap_maestro.failed",
                                 "message_id": message_id,
                                 "error": f"{type(exc).__name__}: {exc}",
+                                **attempt,
                             })), timeout=send_timeout)
                         except Exception:
                             logger.exception(
                                 "Failed to acknowledge handler failure"
                             )
+                            raise exc
+                        if attempt_id is not None:
+                            logger.warning(
+                                "Execution %s attempt %s failed: %s",
+                                message_id, attempt_id, exc,
+                            )
+                            continue
                         raise
                     await asyncio.wait_for(
                         websocket.send(acknowledgement), timeout=send_timeout

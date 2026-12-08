@@ -43,6 +43,25 @@ class Report(BaseModel):
     cpu_count: int | None
 
 
+class RetryPolicy(BaseModel):
+    max_attempts: int
+    retry_delay: float
+    idempotent: bool
+    retry_unknown: bool
+
+
+class ExecutionAttempt(BaseModel):
+    attempt_number: int
+    attempt_id: str
+    status: Literal["pending", "completed", "failed", "unknown"]
+    result: Any
+    error: str | None
+    started_at: datetime
+    finished_at: datetime | None
+    deadline_at: datetime | None = None
+    timed_out_at: datetime | None = None
+
+
 class ExecutionRecord(BaseModel):
     worker_id: str
     status: Literal["pending", "completed", "failed", "unknown"]
@@ -50,6 +69,11 @@ class ExecutionRecord(BaseModel):
     result: Any
     error: str | None
     updated_at: datetime
+    retry_state: Literal["waiting", "scheduled", "completed", "exhausted", "not_retryable"] | None = None
+    next_retry_at: datetime | None = None
+    attempt_history: list[ExecutionAttempt] | None = None
+    deadline_at: datetime | None = None
+    timed_out_at: datetime | None = None
 
 
 class DispatchRecord(BaseModel):
@@ -57,6 +81,8 @@ class DispatchRecord(BaseModel):
     payload: Any
     created_at: datetime
     executions: list[ExecutionRecord]
+    retry_policy: RetryPolicy | None = None
+    execution_timeout: float | None = None
 
 
 @node.router.get("/health")
@@ -101,6 +127,7 @@ async def collect_snapshots():
 @node.router.get(
     "/collections/{collection_id}/executions",
     response_model=DispatchRecord,
+    response_model_exclude_unset=True,
     responses={404: {"description": "Unknown collection"}},
 )
 async def collection_executions(collection_id: UUID):

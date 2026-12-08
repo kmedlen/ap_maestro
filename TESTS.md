@@ -169,7 +169,7 @@ test dependencies or package extras were added.
 
 Verified: 2026-12-07T19:50:33+00:00.
 
-The current package suite passed all 80 tests in 0.280 seconds inside a
+At the durable-dispatch stage, the package suite passed all 80 tests in 0.280 seconds inside a
 read-only Docker container with networking disabled and temporary /tmp storage.
 The new checks cover transactional persistence, duplicate IDs, rollback, legacy
 broadcasts, worker/session-bound acknowledgements, interrupted sends, restart
@@ -227,3 +227,312 @@ A report may exist even when its acknowledgement was lost and its execution
 is unknown. A surviving connection's valid late acknowledgement may resolve
 that uncertainty. These checks do not prove exactly-once execution, durable
 throughput, buffer-saturation behavior, or live Kubernetes deployment.
+
+## Bounded Retry Verification
+
+Verified: 2026-12-07T20:24:24+00:00.
+
+The initial package suite passed 99 tests in 0.693 seconds. An additional
+fault check then exposed the partial-batch claim failure recorded below.
+After correction, the full suite passed 100 tests in 0.757 seconds, including
+the new two-worker regression and updated single-claim failure test.
+
+The suite covers retry policy validation, delay enforcement, exhaustion,
+attempt-ID checks, reconnect waiting, restart reconciliation, schema/row
+preservation, lifecycle cleanup, snapshot recognition, optional inspection
+fields, and partial-batch claim failures. The container had networking disabled
+and a read-only root filesystem with temporary /tmp storage.
+
+The six container scenarios below ran before the per-claim correction. After
+that correction, the full suite and isolated batch-failure check were rerun.
+Correction verified: 2026-12-07T20:29:03+00:00.
+
+### Passed: Default compatibility
+
+With retries disabled, a handler failure still exits its worker after one attempt.
+Inspection responses contain no retry-only fields.
+Collection=529b5ab3-34a5-4512-861d-e06a0e2e3d19
+
+### Passed: Eventual success
+
+One worker failed twice and completed on attempt three with unique attempt IDs and
+respected retry delays. Other workers ran once. All three reports were saved.
+Collection=29644aaa-5abb-481b-ab35-b3a8a5acdbd2
+
+### Passed: Exhaustion
+
+Read-only report storage failed exactly three times, then remained failed/exhausted
+without a fourth attempt. The v2 worker stayed connected without restarting.
+Collection=a6bff397-173b-4253-908f-baf0f0bd1433
+
+### Passed: Unknown outcomes remain opt-in
+
+A worker was killed after writing a report but before acknowledgement. Its unknown
+outcome was not retried, even after the same worker ID reconnected.
+Collection=470b3794-1b36-47c6-a187-04298a6ac386
+
+### Passed: Opted-in unknown recovery
+
+No attempt was consumed while the assigned worker was offline. After its stable ID
+reconnected, attempt two completed using the existing report, preserving report bytes
+and modification time. Collection=3558006c-20b2-45e0-a7d6-a8c2ed43a7bf
+
+### Passed: Scheduled retry survives scheduler crash
+
+A saved failed attempt and policy survived SIGKILL. After restart, attempt two completed
+without recreating the request; prior history and default responses were unchanged, and
+SQLite integrity_check returned ok. Collection=e1861b6b-f613-42ce-b458-d731654a63a4
+
+### Passed after correction: Partial database failure in a multi-worker retry batch
+
+The initial check prepared two failed executions for retry. The first retry
+claim committed; the second claim raised a simulated database error. Processing
+exited before sending the first committed attempt, leaving it pending while its
+connection remained live.
+
+The correction logs and skips an individual failed claim, then sends the other
+successfully committed attempts. The updated fault check confirmed that:
+
+- The first committed retry was sent despite the second claim's database error.
+- The failed claim consumed no additional attempt and remained scheduled.
+- Removing the fault let the second worker retry on the next pass.
+- The first worker was not sent a duplicate retry on that pass.
+- Both executions accepted their current attempt acknowledgements and completed.
+
+A deterministic regression test in tests/test_dispatch.py covers this sequence.
+The single-claim failure test verifies logging without incrementing or sending.
+
+### Evidence and limits
+
+The Compose project is multi-scheduler-bounded-retries. Its containers are
+stopped; its database and report volumes are preserved. The partial-batch
+check ran separately in an ephemeral, network-disabled, read-only container
+using an in-memory database. Runtime validators remain temporary.
+
+Default dispatch still uses one attempt and preserves its response shape.
+Retries require the caller's idempotence assertion. Unknown-outcome retries are
+explicitly enabled and can duplicate completed work. Worker IDs must remain
+stable; waiting for a missing worker is not bounded by the attempt count.
+Execution deadlines, retention cleanup, exactly-once execution, long-duration
+load, and live Kubernetes runtime remain outside this verification.
+
+## Execution Deadline Verification
+
+Verified: 2026-12-07T20:54:16+00:00.
+
+The current package suite passed 123 tests in 1.048 seconds in a network-disabled
+Docker container with a read-only root filesystem and temporary /tmp storage.
+Earlier verification sections describe their respective implementation stages.
+
+The new regressions cover invalid and unrepresentable timeouts, transactional
+policy/deadline writes, live-connection expiry, retry opt-in, per-attempt budgets,
+fresh retry deadlines, valid late acknowledgements, stale attempt IDs, terminal
+outcome preservation, restart behavior, reconstruction for explicitly timed
+policies, expiry-write rollback, schema/row preservation, and optional API fields.
+Default response-shape and existing retry regressions remain in the full suite.
+
+### Passed: Expiry with a live worker
+
+A one-second deadline became unknown while the async-delayed worker remained registered
+and its process stayed running. No retry occurred.
+Collection=e91fa411-93c4-4bd7-bd54-65805690e1e9
+
+### Passed: Late completion preserves deadline evidence
+
+The same worker later acknowledged success without being cancelled or restarted. Its
+result was accepted for the current attempt, and both inspection/history retained
+timed_out_at. Collection=e91fa411-93c4-4bd7-bd54-65805690e1e9
+
+### Passed: Remaining budget does not imply unknown retry
+
+Even with max_attempts=2, deadline uncertainty was not retried while retry_unknown
+remained false. A valid late result completed the original attempt.
+Collection=7b9ef041-bf81-485c-9f60-c4282a231c91
+
+### Passed: Opted-in retry receives a fresh deadline
+
+Attempt one timed out; attempt two received a new ID and full three-second deadline. The
+stale first acknowledgement did not complete attempt two. The second attempt completed
+using the same report bytes and modification time. Other workers ran once.
+Collection=8e9d1a6f-d801-4c01-9047-f909fa37be73
+
+### Passed: Expired deadline survives scheduler downtime
+
+A pending request crossed its saved deadline while the scheduler was stopped. Startup
+recorded deadline expiry before generic restart interruption, preserving the original
+deadline and timeout policy. Collection=2a38a50b-0f98-4c82-a862-94b45e181e43
+
+### Passed: Post-restart collection and database integrity
+
+After replacing the deliberately held test fixture, all three workers completed a new
+timed collection. SQLite integrity_check returned ok.
+Collection=254cd341-16e6-42d7-bd69-77d1f47c6e29
+
+### Evidence and limits
+
+The isolated Compose project is multi-scheduler-execution-deadlines. Containers
+are stopped, and scheduler-data and demo-reports volumes are preserved. The
+runtime validator is temporary; regression tests are saved in tests/test_dispatch.py
+and tests/test_auth.py. No Git commit was made.
+
+Deadlines are opt-in and apply per recorded attempt, including network and worker
+queueing. Polling occurs once per second and may be delayed by the event loop or
+database. A timeout records uncertainty; it does not stop worker code or turn
+dispatch() into an execution-waiting call. A valid late result can resolve the
+current attempt while retaining its timeout marker. A retry requires the existing
+policy and idempotence assertion, and retrying unknown work can duplicate effects.
+Waiting for a missing worker before a retry is not bounded by this deadline.
+
+The scheduler-downtime check deliberately replaced its held test worker after
+observing startup expiry, to restore the fixture. That replacement was a test
+cleanup action; the deadline itself did not cancel or restart the worker.
+Long-duration load, live Kubernetes runtime, retention cleanup, and exactly-once
+execution remain outside these checks.
+
+## Passed: Repeatable Package and Container Test Runner
+
+Verified locally on 2026-12-07 with Python 3.12 and Docker Compose.
+
+```sh
+uv run --no-project --isolated --python 3.12 python -B tests/run_all.py
+```
+
+The installed-package suite passed all 123 tests with networking disabled, a
+read-only root filesystem, and temporary /tmp storage. The saved integration
+suite in tests/integration/test_recovery.py passed all ten scenarios:
+
+| Test | How it passed |
+| --- | --- |
+| Worker crash recovery | SIGKILL was detected and logged; two workers continued, then all three completed after restart. |
+| Scheduler crash and history | Completed history survived; interrupted work became unknown; a fresh collection completed and SQLite integrity was ok. |
+| Transient handler failure | Two failures preceded success on attempt three; attempt IDs and retry delays were verified. |
+| Permanent report write failure | Read-only storage exhausted three attempts, saved errors, and left the worker running without further retries. |
+| Unknown outcome by default | Killing a worker after its report write recorded unknown without retry; the report stayed unchanged after reconnection. |
+| Opted-in unknown retry | Retry waited for the original worker, then completed using the existing report bytes and modification time. |
+| Connected-worker deadline | Expiry recorded uncertainty while the worker stayed connected; late completion preserved timeout evidence. |
+| Fresh deadline and stale acknowledgement | Attempt two received a fresh deadline and ID; the old acknowledgement did not complete it; report reuse was verified. |
+| Scheduled retry across restart | A due retry and its earlier attempt history survived scheduler SIGKILL and restart; SQLite integrity was ok. |
+| Deadline across downtime | Startup recorded the expired saved deadline; a subsequent timed collection completed and SQLite integrity was ok. |
+
+The runner built one uniquely tagged image and used a separate Compose project
+for each scenario. It published no host ports and removed its own containers,
+networks, volumes, and image afterward. Earlier manually preserved demo volumes
+were not used. Test fixtures and this record remain outside src/.
+
+The pull-request workflow invokes the same command on Ubuntu 24.04. It has not
+been executed on GitHub in this session. TLS, network partitions, longer load,
+and live Kubernetes remain separate from these ten automated scenarios.
+
+The initial local uv download failed with an UnknownIssuer certificate error.
+Using the system certificate store allowed provisioning and the full test run;
+no certificate checks were disabled.
+
+## Execution Record Retention
+
+Added real SQLite regressions for expiry of completed, failed, unknown, and empty
+dispatches; preservation of recent updates and the exact cutoff boundary; pending
+work and offline retries; whole-dispatch preservation; deletion of related rows;
+legacy/job table preservation; ID reuse; and rollback of a failed cleanup.
+Background-loop tests cover immediate/hourly cleanup, disabled retention, and
+continued retry processing after cleanup errors. Configuration tests cover the
+seven-day default, custom positive whole days, None, and invalid values.
+
+Verified on 2026-12-07 using:
+
+```sh
+uv run --no-project --isolated --python 3.12 python -B tests/run_all.py
+```
+
+All 134 package tests passed in 1.222 seconds, including the 11 new retention
+regressions. All ten container integration scenarios passed in 109.666 seconds.
+The runner completed cleanup successfully. Python syntax and git diff --check
+also passed. Run ID: 6e5f1599ea5042fb93b8e22d31605556.
+
+## SQLite Backup and Restore
+
+The saved integration test creates an online SQLite backup containing a completed
+retried dispatch, an interrupted timed dispatch, and a custom persisted date job.
+It copies the backup out of the source container and restores it into a separate
+Compose project with independent SQLite and report volumes, with all target
+services stopped while restoring.
+
+Assertions cover backup/restored database integrity and foreign keys; preserved
+completed history, attempt IDs, retry policies, and deadlines; expiry of pending
+work after downtime; absence of post-backup requests and source report files;
+execution/removal of the persisted one-shot job; and a fresh three-worker
+collection after restoration. The source stays stopped during target recovery.
+
+Verified on 2026-12-07 using:
+
+```sh
+uv run --no-project --isolated --python 3.12 python -B tests/run_all.py
+```
+
+All 134 package tests passed in 1.362 seconds. All eleven container integration
+tests passed in 168.324 seconds, including the separate-project restore test.
+The restored custom job executed once and was removed from the schedule; saved
+history matched, the original overdue deadline was preserved, startup recorded
+its expiry, and a fresh collection produced three reports. Integrity and foreign
+key checks passed for the backup and restored database. The runner completed
+cleanup successfully. Run ID: 212734913a0f4a919e47ad77fcd11408.
+
+This proves the controlled recovery scenario, not automated backups, cross-version
+restore compatibility, report-file recovery, or exactly-once external effects.
+
+## Development Packaging and Release Verification
+
+The release verifier builds a source archive and a wheel from a temporary copy,
+checks that tests and TESTS.md are excluded, and checks the optional dev metadata.
+It installs each artifact in a separate clean Python 3.12 environment, verifies
+that the package loads from that environment with SQLite as the default and no
+optional PostgreSQL driver, runs a minimal scheduler/dispatch lifecycle, and
+runs the existing package tests against each installation.
+
+Verified on 2026-12-07 using:
+
+```sh
+UV_SYSTEM_CERTS=true uv run --no-project --isolated --python 3.12 python -B tests/verify_distribution.py
+```
+
+The source archive and wheel both excluded tests and TESTS.md. Each artifact
+installed into a separate clean environment, passed the SQLite smoke check, and
+passed all 134 package tests (268 tests across the two installations). Optional
+dev metadata was present, while build and psycopg were absent from both default
+installations. The `[dev]` environment built both artifacts using the uv installer.
+Existing locked dependency versions were preserved; only build, colorama,
+packaging, and pyproject-hooks were added. Syntax and git diff --check passed.
+Builds and installations occurred in temporary directories; the existing checkout
+virtual environment and generated package metadata were not modified.
+
+## Optional PostgreSQL Storage
+
+The release verifier's --postgres mode starts a disposable PostgreSQL 17 server,
+verifies that each default artifact installation still uses SQLite without a
+PostgreSQL driver, then installs the postgres extra and runs seven backend checks
+against each artifact. Each test uses its own schema in the runner-owned database.
+
+Coverage includes a custom persisted job across scheduler restart; acknowledgements
+and duplicate/batch rollback; retry budgets, fresh deadlines, and stale attempt IDs;
+startup expiry and valid late results; retention with active-work preservation;
+cleanup rollback; and rollback after terminating an active database session.
+Package tests also verify useful missing-driver errors without exposing credentials
+and preservation of unrelated import failures.
+
+Verified on 2026-12-07 using:
+
+```sh
+UV_SYSTEM_CERTS=true uv run --no-project --isolated --python 3.12 python -B tests/verify_distribution.py --postgres
+```
+
+The wheel installation passed 136 package tests in 1.331 seconds and seven
+PostgreSQL tests in 2.853 seconds. The source-archive installation passed 136
+package tests in 1.340 seconds and seven PostgreSQL tests in 2.731 seconds:
+286 tests across both installations. Artifact exclusion, optional-dependency
+metadata, default SQLite smoke checks, and absence of PostgreSQL drivers from
+base installations also passed. Existing locked versions were preserved; only
+psycopg and psycopg-binary 3.3.9 were added. The disposable PostgreSQL container
+ap-maestro-postgres-2f78148395514e04bb290f7ef766d112 and its data were removed.
+Syntax and git diff --check passed. No existing demo database was used.
+
+This does not establish multiple-scheduler coordination, automatic SQLite data
+migration, PostgreSQL failover, PostgreSQL backup/restore, or a server-version matrix.
