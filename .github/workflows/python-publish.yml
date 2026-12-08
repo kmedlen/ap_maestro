@@ -1,0 +1,106 @@
+name: Upload Python Package
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  release-build:
+    if: >-
+      ${{ !github.event.release.prerelease &&
+          endsWith(github.event.release.tag_name, '.0.0') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: "0.13.9"
+          python-version: "3.12"
+          require-checksums: true
+
+      - name: Validate release version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import tomllib
+
+          tag = os.environ["RELEASE_TAG"]
+          version = tomllib.loads(
+              Path("pyproject.toml").read_text()
+          )["project"]["version"]
+
+          if not re.fullmatch(r"v[1-9][0-9]*\.0\.0", tag):
+              raise SystemExit("Expected a major-release tag such as v1.0.0")
+
+          if tag != f"v{version}":
+              raise SystemExit(
+                  f"Tag {tag} does not match package version {version}"
+              )
+          PY
+
+      - name: Run package and container tests
+        run: >
+          uv run --no-project --isolated --python 3.12
+          python -B tests/run_all.py
+
+      - name: Verify distributions and PostgreSQL support
+        run: >
+          uv run --no-project --isolated --python 3.12
+          python -B tests/verify_distribution.py --postgres
+
+      - name: Build release distributions
+        run: |
+          uv sync --locked --extra dev
+          uv run --no-sync python -m build --installer uv
+
+      - name: Check built distributions import successfully
+        run: |
+          for artifact in dist/*.whl dist/*.tar.gz; do
+            uv run --no-project --isolated --python 3.12 \
+              --with "$artifact" \
+              python -c "from ap_maestro import Scheduler"
+          done
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dists
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  pypi-publish:
+    runs-on: ubuntu-24.04
+    needs: release-build
+
+    permissions:
+      id-token: write
+
+    environment:
+      name: pypi
+      url: https://pypi.org/project/ap-maestro/
+
+    steps:
+      - name: Retrieve release distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Publish release distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
