@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "ap-maestro"
 description = "A lightweight Python scheduler and worker framework built with APScheduler, FastAPI, and WebSockets."
 readme = "README.md"
-version = "0.1.0"
+version = "0.2.0"
 requires-python = ">=3.11"
 dependencies = [
     "apscheduler[sqlalchemy]==3.11.3",
