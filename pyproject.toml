@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ap-maestro"
-version = "0.1.0"
+version = "0.0.1"
 requires-python = ">=3.11"
 dependencies = [
     "apscheduler[sqlalchemy]==3.11.3",
